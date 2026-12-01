@@ -11613,28 +11613,93 @@ def push_factory(data: dict, tries: int = 3) -> bool:
     return False
 
 
+SCORECARD_BACKFILL_DAYS = 45  # how far back the gate looks for days its factory record lacks
+SCORECARD_BACKFILL_PER_PASS = 3  # rebuilt days per gate pass: each one pages GitHub's PR list back to its day
+SCORECARD_BACKFILL_EVERY_S = 3600
+
+
+def scorecard_days_due(today: dt.date, state: dict, days_have: set[str]) -> list[dt.date]:
+    """The UTC days whose scorecard is owed, oldest first. 2026-12-01: the gate wrote only yesterday's card, so a host
+    that missed a whole UTC day (nyx asleep 11-07..11-09, a stop over two midnights) lost that day for good: nyx's
+    factory record had no 11-06, 11-07, 11-08, 11-11, 11-14 or 11-15. Owed now: every day since the last written
+    one, plus any hole in this host's factory record inside SCORECARD_BACKFILL_DAYS (from its first recorded day on)."""
+    yesterday = today - dt.timedelta(days=1)
+    floor = today - dt.timedelta(days=SCORECARD_BACKFILL_DAYS)
+    due: set[dt.date] = set()
+    try:
+        last = dt.date.fromisoformat(str(state.get("last_daily_summary"))) - dt.timedelta(days=1)  # day last carded
+    except ValueError:
+        last = None
+    if last is None or last < yesterday:
+        start = max(last + dt.timedelta(days=1), floor) if last else yesterday
+        due |= {start + dt.timedelta(days=i) for i in range((yesterday - start).days + 1)}
+    if days_have:
+        first = max(dt.date.fromisoformat(min(days_have)), floor)
+        due |= {d for i in range((yesterday - first).days + 1)
+                if (d := first + dt.timedelta(days=i)).isoformat() not in days_have}
+    return sorted(d for d in due if d <= yesterday)
+
+
+def insert_scorecard(text: str, day: dt.date, md: str) -> str:
+    """Scorecards sit newest first at the top of the log: put a day's card above the first older one, once."""
+    if re.search(rf"^# Scorecard {day.isoformat()} ", text, re.MULTILINE):
+        return text
+    for m in re.finditer(r"^# Scorecard (\d{4}-\d{2}-\d{2}) ", text, re.MULTILINE):
+        if m.group(1) < day.isoformat():
+            return text[:m.start()] + md + text[m.start():]
+    return md + text
+
+
 def write_scorecard_if_due(force_day: dt.date | None = None) -> bool:
+    """Write (and publish) every owed day's scorecard: yesterday's first, then up to SCORECARD_BACKFILL_PER_PASS older
+    missed days, oldest first, at most hourly. `force_day` writes that one day (`churn scorecard --day D --write`)."""
     today = now().date()
+    yesterday = today - dt.timedelta(days=1)
     state = load_state()
-    if force_day is None and state.get("last_daily_summary") == today.isoformat():
-        return False
-    day = force_day or today - dt.timedelta(days=1)
-    try:
-        c = scorecard(day, state)
-        md = scorecard_md(c)
-    except Exception as e:  # noqa: BLE001 -- a scorecard failure must never stop the gate
-        log(f"scorecard for {day} failed: {str(e)[:200]}")
-        return False
-    LOG.write_text(md + (LOG.read_text() if LOG.exists() else ""))
-    try:
-        if c.get("factory"):
-            record_factory(c)
-    except Exception as e:  # noqa: BLE001 -- publishing must never stop the gate
-        log(f"factory metrics for {day} failed: {str(e)[:200]}")
-    if force_day is None:
+    backfill = False
+    if force_day is not None:
+        days = [force_day]
+    else:
+        try:
+            have = set((json.loads(FACTORY.read_text()).get("days") or {}) if FACTORY.exists() else {})
+        except ValueError:
+            have = set()
+        due = scorecard_days_due(today, state, have)
+        old = [d for d in due if d < yesterday]
+        last_try = parse_iso(state.get("scorecard_backfill_at"))
+        if old and last_try and (now() - last_try).total_seconds() < SCORECARD_BACKFILL_EVERY_S:
+            old = []  # a day that cannot be rebuilt costs one try an hour, not one a tick
+        days = ([yesterday] if yesterday in due else []) + old[:SCORECARD_BACKFILL_PER_PASS]
+        backfill = bool(old)
+        if not days:
+            if state.get("last_daily_summary") != today.isoformat() and yesterday not in due:
+                with edit_state() as st:
+                    st["last_daily_summary"] = today.isoformat()
+            return False
+    wrote: list[dt.date] = []
+    for day in days:
+        try:
+            c = scorecard(day, state)
+            md = scorecard_md(c)
+        except Exception as e:  # noqa: BLE001 -- a scorecard failure must never stop the gate
+            log(f"scorecard for {day} failed: {str(e)[:200]}")
+            break
+        LOG.write_text(insert_scorecard(LOG.read_text() if LOG.exists() else "", day, md))
+        if force_day is None and day < yesterday:
+            log(f"scorecard for {day} written late: a missed day, backfilled")
+        try:
+            if c.get("factory"):
+                record_factory(c)
+        except Exception as e:  # noqa: BLE001 -- publishing must never stop the gate
+            log(f"factory metrics for {day} failed: {str(e)[:200]}")
+        wrote.append(day)
+    if force_day is None and (backfill or yesterday in wrote):
         with edit_state() as st:
-            st["last_daily_summary"] = today.isoformat()
-    return True
+            if backfill:
+                st["scorecard_backfill_at"] = iso(now())
+            if yesterday in wrote:
+                st["last_daily_summary"] = today.isoformat()
+    return bool(wrote)
 
 
 def cmd_scorecard(a) -> int:

@@ -10,6 +10,7 @@ import datetime as dt
 import importlib.machinery
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -411,6 +412,69 @@ def test_scorecard_is_written_once_a_day_on_top_of_the_log(churn, monkeypatch):
     assert churn.write_scorecard_if_due() is False
     text = churn.LOG.read_text()
     assert text.startswith("# Scorecard ") and text.count("# Scorecard") == 1 and text.endswith("- old line\n")
+
+
+def _catch_up_setup(churn, monkeypatch, at, have, last=None):
+    """A host whose factory record holds the days `have`, with fake scorecards and no GitHub."""
+    monkeypatch.setattr(churn, "now", lambda: at)
+    written = []
+
+    def fake(day, state):
+        written.append(str(day))
+        return {"day": str(day), "factory": {"x": 1}, "churn_merged": [], "total_usd": 0, "usd_per_merged_churn_pr": None}
+    monkeypatch.setattr(churn, "scorecard", fake)
+    monkeypatch.setattr(churn, "scorecard_md", lambda c: f"# Scorecard {c['day']} (UTC day; written by the gate)\n- n\n\n")
+    monkeypatch.setattr(churn, "push_factory", lambda data: True)
+    churn.FACTORY.write_text(json.dumps({"days": {d: {"x": 1} for d in have}}))
+    if last:
+        with churn.edit_state() as st:
+            st["last_daily_summary"] = last
+    return written
+
+
+def test_a_host_that_slept_through_days_writes_every_missed_scorecard(churn, monkeypatch):
+    """2026-12-01: nyx slept 11-06 00:06Z .. 11-10 02:06Z and the gate wrote only 11-09, losing 11-06..11-08."""
+    at = dt.datetime(2026, 11, 10, 2, 6, tzinfo=dt.timezone.utc)
+    have = [f"2026-11-0{d}" for d in range(1, 6)]
+    written = _catch_up_setup(churn, monkeypatch, at, have, last="2026-11-06")
+    churn.LOG.write_text("# Scorecard 2026-11-05 (UTC day; written by the gate)\n- n\n\n- log line\n")
+    assert churn.write_scorecard_if_due() is True
+    assert written == ["2026-11-09", "2026-11-06", "2026-11-07", "2026-11-08"]  # yesterday first, then oldest first
+    heads = re.findall(r"^# Scorecard (\S+)", churn.LOG.read_text(), re.MULTILINE)
+    assert heads == ["2026-11-09", "2026-11-08", "2026-11-07", "2026-11-06", "2026-11-05"]  # newest first, in order
+    assert sorted(json.loads(churn.FACTORY.read_text())["days"])[-4:] == ["2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09"]
+    assert churn.load_state()["last_daily_summary"] == "2026-11-10"
+    assert churn.write_scorecard_if_due() is False  # all caught up
+
+
+def test_old_holes_in_the_factory_record_are_backfilled_a_few_at_a_time_hourly(churn, monkeypatch):
+    at = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+    holes = {"2026-11-06", "2026-11-07", "2026-11-08", "2026-11-11", "2026-11-14", "2026-11-15"}
+    days = [str(dt.date(2026, 11, 1) + dt.timedelta(days=i)) for i in range(30)]
+    written = _catch_up_setup(churn, monkeypatch, at, [d for d in days if d not in holes], last="2026-12-01")
+    assert churn.write_scorecard_if_due() is True
+    assert written == ["2026-11-06", "2026-11-07", "2026-11-08"]  # SCORECARD_BACKFILL_PER_PASS
+    assert churn.write_scorecard_if_due() is False and len(written) == 3  # the next pass waits an hour
+    monkeypatch.setattr(churn, "now", lambda: at + dt.timedelta(hours=1, minutes=1))
+    assert churn.write_scorecard_if_due() is True
+    assert written[3:] == ["2026-11-11", "2026-11-14", "2026-11-15"]
+    assert "written late" in churn.LOG.read_text()
+
+
+def test_no_backfill_before_the_hosts_first_day_or_past_the_lookback(churn, monkeypatch):
+    at = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+    today = at.date()
+    assert churn.scorecard_days_due(today, {"last_daily_summary": "2026-12-01"}, {"2026-11-29", "2026-11-30"}) == []
+    far = {str(today - dt.timedelta(days=i)) for i in range(1, 80) if i != 60}  # a hole older than the lookback
+    assert churn.scorecard_days_due(today, {"last_daily_summary": "2026-12-01"}, far) == []
+    assert churn.scorecard_days_due(today, {}, set()) == [today - dt.timedelta(days=1)]
+
+
+def test_a_backfilled_card_is_never_written_twice(churn):
+    text = "# Scorecard 2026-11-09 (x)\n\n# Scorecard 2026-11-05 (x)\n"
+    once = churn.insert_scorecard(text, dt.date(2026, 11, 7), "# Scorecard 2026-11-07 (x)\n")
+    assert once.index("2026-11-09") < once.index("2026-11-07") < once.index("2026-11-05")
+    assert churn.insert_scorecard(once, dt.date(2026, 11, 7), "# Scorecard 2026-11-07 (x)\n") == once
 
 
 def test_a_scorecard_failure_never_stops_the_gate(churn, monkeypatch):
@@ -3736,7 +3800,7 @@ def test_credit_cli_add_sync_and_unblock(credit, capsys):
     churn.cmd_credit(ns("sync", "80"))  # the Console says $80 left; the ledger said $87.50
     st = churn.load_state()
     assert churn.credit_balance(st)["balance"] == 80 and st["credit"]["blocked"]
-    churn.cmd_credit(ns("add", "25", expires="2026-12-01"))
+    churn.cmd_credit(ns("add", "25", expires=str((churn.now() + dt.timedelta(days=30)).date())))  # was a fixed 2026-12-01: red from that day on
     st = churn.load_state()
     assert "blocked" not in st["credit"] and churn.credit_balance(st)["balance"] == 105
     assert "balance $105.00" in capsys.readouterr().out
