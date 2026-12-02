@@ -742,6 +742,36 @@ def test_red_main_issues_become_ci_work_once(churn):
     assert churn.queue_main_red(st2, reds[:1]) == []  # a live worker is on it
 
 
+def test_a_red_main_issue_open_two_hours_raises_a_phone_alert(churn):
+    """Owner 2026-12-02: main sat red ~6.5 h behind an owner question that auto-held; any red-main issue older than
+    RED_MAIN_ALERT_H alerts the phone, a young one does not, and the alert carries the issue number and age."""
+    calls = []
+
+    def send(key, title, msg, **kw):
+        calls.append((key, title, msg, kw))
+        return True
+
+    old = churn.iso(churn.now() - dt.timedelta(hours=3))
+    young = churn.iso(churn.now() - dt.timedelta(minutes=30))
+    issues = [
+        {"number": 9906, "title": "main is red: rosetta-audit", "created_at": old},
+        {"number": 9907, "title": "main is red: CI cap report", "created_at": young},
+        {"number": 9908, "title": "main is red: no date"},
+    ]
+    assert churn.alert_stale_red_main(issues, notifier=send) == ["#9906"]
+    key, title, msg, kw = calls[0]
+    assert key == "red-main-9906" and "3 h" in title and "#9906" in msg and "rosetta-audit" in msg
+    assert kw["priority"] == "high" and kw["cooldown_h"] == 6.0
+    assert len(calls) == 1  # the young issue and the undated one raise nothing
+    assert churn.alert_stale_red_main([], notifier=send) == []
+
+
+def test_a_suppressed_alert_is_not_reported_as_sent(churn):
+    old = churn.iso(churn.now() - dt.timedelta(hours=5))
+    issues = [{"number": 9906, "title": "main is red: rosetta-audit", "created_at": old}]
+    assert churn.alert_stale_red_main(issues, notifier=lambda *a, **k: False) == []  # `notify` cooldown or no topic
+
+
 def test_an_approved_pr_no_longer_blocks_its_after_items(churn):
     h = "aaaa11112222"
     st = {"prs": [{"number": 5095, "reviewed_head": h, "verdict": "merge"}]}
