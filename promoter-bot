@@ -8146,6 +8146,28 @@ def red_main_issues() -> list[dict]:
         return []
 
 
+RED_MAIN_ALERT_H = 2.0  # owner 2026-12-02: main red this long pushes a phone alert even while a worker or a question is on it
+
+
+def alert_stale_red_main(issues: list[dict], notifier=None, hours: float = RED_MAIN_ALERT_H) -> list[str]:
+    """Owner 2026-12-02: main sat red ~6.5 h behind an owner question that auto-held after two ticks (a one-file corpus
+    re-plant, keyword-rosetta#186). Every open `ci-red-main` issue older than `hours` pushes one phone alert, whether a
+    worker, a PR or only a question is on it; `notify` itself limits one alert per key per cooldown, so a long red main
+    re-alerts every 6 h, not every tick. Returns the issues that were alerted."""
+    send = notifier or notify
+    sent: list[str] = []
+    for i in issues:
+        t = parse_iso(i.get("created_at"))
+        if not t or now() - t < dt.timedelta(hours=hours):
+            continue
+        n = int(i["number"])
+        age = (now() - t).total_seconds() / 3600
+        msg = f"#{n} {i.get('title', '')} has been open {age:.1f} h. Main is red; a fix may be waiting on you (owner questions)."
+        if send(f"red-main-{n}", f"main red {age:.0f} h", msg, priority="high", cooldown_h=6.0, tags="warning"):
+            sent.append(f"#{n}")
+    return sent
+
+
 NOISE = {"infra", "flake", "main"}  # ci_digest triage the shepherd handles by rerunning (or main's own fix)
 CI_RED: dict[int, str] = {}  # PR -> its failing checks at the last triage, for the fix brief (#19: no tick to read CI)
 CI_CHECKS: dict[int, list[str]] = {}  # PR -> the names of its real failing checks at the last triage (fix_loop_rounds)
@@ -10760,7 +10782,10 @@ def cmd_tick(a) -> int:
                 with contextlib.suppress(Exception):
                     if stamped := stamp_scopes(st):
                         log("scope from labels: " + ", ".join(stamped), quiet=True)
-                reds = queue_main_red(st, red_main_issues(), snap) if host_role("main_red") else []
+                red_issues = red_main_issues() if host_role("main_red") else []
+                reds = queue_main_red(st, red_issues, snap) if host_role("main_red") else []
+                with contextlib.suppress(Exception):  # an alert must never take the gate down
+                    alert_stale_red_main(red_issues)
                 relabelled = fix_merge_labels(st, snap)
             if reds:
                 log("queued main-red fixes (ci lane): " + ", ".join(reds))
