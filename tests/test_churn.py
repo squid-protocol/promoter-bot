@@ -1516,6 +1516,19 @@ def test_a_failed_precheck_sends_the_run_back_once_then_goes_to_review(churn, mo
     assert len(sent) == 1 and e["precheck"] == "fail" and "FAIL  audits" in e["precheck_problems"] and nudged
 
 
+def test_a_precheck_that_ends_after_the_review_sends_nothing_back(churn, monkeypatch):
+    sent = []
+    monkeypatch.setattr(churn, "gh_json", lambda path: {"body": GOOD_BODY})
+    monkeypatch.setattr(churn, "precheck_problems", lambda meta, body: ["pr_gates --fast is red: FAIL  derived"])
+    monkeypatch.setattr(churn, "cmd_worker", lambda ns: sent.append(ns) or 0)
+    monkeypatch.setattr(churn, "nudge_tick", lambda: None)
+    (churn.RUNS / "r1").mkdir(parents=True)
+    (churn.RUNS / "r1" / "meta.json").write_text(json.dumps({"run_id": "r1", "pr": 7, "worktree": "/x"}))
+    put(churn, reports_pending=[])  # `review done r1` ran while the check waited for the heavy slot
+    churn.cmd_precheck(argparse.Namespace(run_id="r1"))
+    assert sent == []
+
+
 REPORT_LIST = """## Worker's final report
 
 **What changed:** one paragraph.

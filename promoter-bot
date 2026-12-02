@@ -1053,7 +1053,12 @@ def cmd_precheck(a) -> int:
                                                   **({"filled": "class / Sibling gaps from report.md"} if filled else {})},
                                                  indent=1))
     retry = bool(problems) and not meta.get("precheck_of")  # one automatic send-back per run chain, never a loop
+    stale = False
     with edit_state() as state:
+        # 2026-12-02: the check waits for the heavy slot, so a review can settle the run first. Sending it back then
+        # re-ran a merged PR (#9959) and put a second worker in #9717's worktree beside the review's send-back.
+        if retry and not any(e.get("run_id") == a.run_id for e in state.get("reports_pending", [])):
+            retry, stale = False, True
         for e in state.get("reports_pending", []):
             if e.get("run_id") == a.run_id:
                 e["precheck"] = "sent-back" if retry else ("fail" if problems else "pass")
@@ -1078,6 +1083,8 @@ def cmd_precheck(a) -> int:
         with edit_state() as state:
             state["reports_pending"] = [e for e in state.get("reports_pending", []) if e.get("run_id") != a.run_id]
         log(f"precheck sent back {a.run_id} (PR #{meta['pr']}): " + " | ".join(problems)[:300])
+    elif stale:
+        log(f"precheck {a.run_id} (PR #{meta.get('pr')}): already reviewed, not sent back: " + " | ".join(problems)[:300])
     else:
         log(f"precheck {a.run_id} (PR #{meta.get('pr')}): " + ("pass" if not problems else "FAILED again: "
                                                                 + " | ".join(problems)[:300]) + (f" ({err})" if err else ""))
@@ -2065,7 +2072,9 @@ def cmd_worker(a) -> int:
         raise SystemExit(f"model must be one of {sorted(WORKER_BUDGET)}")
     with state_lock():
         state = load_state()
-        if not a.force and not getattr(a, "check_of", None) and (who := held_by_live(state, wt, task)):
+        # --force skips the caps, but the precheck's own resend must never share a worktree with a live run.
+        if (not a.force or getattr(a, "precheck_of", None)) and not getattr(a, "check_of", None) and (
+                who := held_by_live(state, wt, task)):
             raise SystemExit(f"{who} already works on this PR / worktree; --force to override")
         live = claude_slot_holders(state)
         plan = rate_plan(state)
