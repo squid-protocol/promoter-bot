@@ -10,6 +10,7 @@ import datetime as dt
 import importlib.machinery
 import importlib.util
 import json
+import types
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ def churn(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "run_sync_pulse", lambda force=False: None)  # never fetch or update this checkout
     mod.real_sync_units = mod.sync_units
     monkeypatch.setattr(mod, "sync_units", lambda src: "")  # never touch ~/.config/systemd from a test
+    mod._TICK_PERIOD[:] = [1800]  # never read the host's timer; the older idle / limits cases were written at 30 min
     monkeypatch.setattr(mod, "PRIVATE_DIR", tmp_path / "private")  # nor the private checkout or ~/.claude/skills
     monkeypatch.setattr(mod, "SKILLS_DIR", tmp_path / "claude-skills")
     monkeypatch.setattr(mod, "ci_triage", lambda n: None)  # unreadable triage: queue as before
@@ -1140,7 +1142,7 @@ class TestRatePace:
 
     def test_max_workers_still_caps(self, churn, monkeypatch):
         st = rated(churn, monkeypatch, T0 + 4 * H1, queue=[item(1), item(2), item(3)])
-        st["usage"]["rate"] = {"max_workers_burst": 2}
+        st["usage"]["rate"] = {"workers_burst_extra": 0}
         assert launched(churn.gate(st, self.GREEN, [], {}, {})[0]) == [0, 1]
         st["usage"]["rate"] = {}
         assert launched(churn.gate(st, {"verdict": "GREEN", "free_slots": 1}, [], {}, {})[0]) == [0]  # the box too
@@ -1282,7 +1284,7 @@ def test_a_worker_launched_in_a_worktree_with_an_open_pr_is_told_to_update_it(ch
     assert churn.cmd_worker(ns) == 0
     prompt = next(churn.RUNS.iterdir()).joinpath("prompt.md").read_text()
     assert prompt.startswith("THIS WORK IS ALREADY OPEN AS PR #5237") and "HEAD:churn/4174-lgipvs01-linked" in prompt
-    assert "never rebase" in prompt and prompt.endswith("carry on")
+    assert "never rebase" in prompt and prompt.endswith("carry on" + churn.FILE_CAP_LAUNCH_NOTE)
 
 
 # ---------------------------------------------------------------- CI noise never becomes a PR-fix item (2026-10-16)
@@ -7217,3 +7219,30 @@ def test_closeout_queues_no_next_slice_after_a_merged_part_of_followup(churn, mo
     st = churn.load_state()
     assert churn.requeue_next_slice(st, {"pr": 1, "kind": "merged", "issue": 3799}, "more") is None
     assert st.get("queue", []) == []
+
+
+def test_a_burst_is_slots_above_the_cap_and_the_old_ceiling_migrates_to_the_same_limit(churn):
+    """Owner 2026-12-05: one setting each. rate.max_workers_burst 3 did nothing at max_workers 3 and had to be moved with it."""
+    state = {"max_workers": 3, "max_opus": 1, "usage": {"rate": {"max_workers_burst": 3, "max_opus_burst": 2}}}
+    churn.normalize_state(state)
+    rate = state["usage"]["rate"]
+    assert rate == {"workers_burst_extra": 0, "opus_burst_extra": 1}  # same ceilings as before: 3 workers, 2 Opus
+    plan = {"mode": "surplus", "rate": {}, "sustain": 0}
+    assert churn.worker_cap(state, plan, ["sonnet"]) == 3
+    state["max_workers"], rate["workers_burst_extra"] = 4, 1
+    assert churn.worker_cap(state, plan, ["sonnet"]) == 5 and churn.slot_ceiling(state, plan) == 5  # the burst follows the cap
+
+
+def test_the_tick_period_comes_from_the_timer(churn, monkeypatch):
+    churn._TICK_PERIOD.clear()
+    monkeypatch.setattr(churn, "run", lambda cmd, **kw: types.SimpleNamespace(stdout="{ OnCalendar=*-*-* *:00/15:00 ; next_elapse=x }"))
+    assert churn.tick_period_s() == 900
+    churn._TICK_PERIOD.clear()
+    monkeypatch.setattr(churn, "run", lambda cmd, **kw: None)  # no systemd, or a stubbed run: the default
+    assert churn.tick_period_s() == churn.DEFAULT_TICK_PERIOD_S
+
+
+def test_the_tick_status_lists_the_live_settings_the_skill_names(churn):
+    text = churn.live_settings({"max_workers": 3, "max_opus": 1, "usage": {"pace": "off", "rate": {"workers_burst_extra": 0}}})
+    assert "max_workers 3," in text and "rate.workers_burst_extra 0," in text and "pace off," in text
+    assert f"stall_after_ticks {churn.STALL_AFTER}," in text and "tick_period_min 30," in text and f"file_cap {churn.FILE_CAP}," in text
