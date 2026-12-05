@@ -1282,7 +1282,7 @@ def test_a_worker_launched_in_a_worktree_with_an_open_pr_is_told_to_update_it(ch
     assert churn.cmd_worker(ns) == 0
     prompt = next(churn.RUNS.iterdir()).joinpath("prompt.md").read_text()
     assert prompt.startswith("THIS WORK IS ALREADY OPEN AS PR #5237") and "HEAD:churn/4174-lgipvs01-linked" in prompt
-    assert "never rebase" in prompt and prompt.endswith("carry on")
+    assert "never rebase" in prompt and prompt.endswith("carry on" + churn.FILE_CAP_LAUNCH_NOTE)
 
 
 # ---------------------------------------------------------------- CI noise never becomes a PR-fix item (2026-10-16)

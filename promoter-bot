@@ -786,6 +786,14 @@ NO_CLASS_TABLE = "the PR body is missing or has no class table / Sibling gaps (g
 # 5, 62% at 6-7, and 52 of 64 PRs over 5 stated no exception). Regenerated files don't count: goldens, baselines,
 # ledgers, evidence / coverage records, generated docs, lock / pin files, data. 0 turns the check off.
 FILE_CAP = int(_CFG.get("file_cap", 5))
+# Owner 2026-12-05: the cap is set in ONE place, config.json `file_cap`. Every prompt, brief, message and the tick's
+# status read it from here; the skill and gitgalaxy's rule files name "the file cap" without a number, and a worker's
+# launch prompt ends with FILE_CAP_LAUNCH_NOTE, which overrides any number they still carry.
+FILE_CAP_RULE = f"{FILE_CAP}-file rule"
+FILE_CAP_LAUNCH_NOTE = (f"\n\nFile cap (the driver's `file_cap`, the only place it is set): at most {FILE_CAP} hand-written "
+                        "files in this PR (source + tests + docs; regenerated golden / baseline / ledger / generated files "
+                        "don't count). This number overrides any file-cap number in the skill, .claude/rules or agent files.\n"
+                        if FILE_CAP else "")
 REGENERATED_RE = re.compile(r"golden_master|refraction_snapshot|scan_output|/evidence/|evidence_report|det_sweep_coverage"
                             r"|provenance|ledger|baseline|_scores|survivors|infeasible_outcomes|register/|\.lock$"
                             r"|(^|/)pins?\.|\.test_durations$|\.(json|jsonl|txt|csv|dat|snap|svg)(\.gz)?$")
@@ -797,7 +805,8 @@ FILE_CAP_EXCEPTION = re.compile(r"(?im)^[*_ ]*File-cap exception[*_ ]*:\s*\S")
 # when whoever launched the work granted it: the words "file-cap exception" in the run's task, or in the task of an
 # earlier run on the same branch (a fix run keeps the first run's grant). `churn queue add --file-cap-exception` adds them.
 FILE_CAP_GRANT = re.compile(r"(?i)file-cap exception")
-FILE_CAP_GRANT_NOTE = " File-cap exception granted: this one PR may exceed the 5-file rule; say why in a `File-cap exception:` line in its body."
+FILE_CAP_GRANT_NOTE = (f" File-cap exception granted: this one PR may exceed the {FILE_CAP_RULE}; say why in a "
+                       "`File-cap exception:` line in its body.")
 
 
 def file_cap_granted(meta: dict, runs_dir: Path | None = None) -> bool:
@@ -1000,8 +1009,8 @@ def precheck_grants(st: dict, meta: dict) -> dict:
 # the same check before `gh pr create`.
 SELFCHECK_NOTE = ("\n\nBefore `gh pr create`: write the PR body to a file and run `churn selfcheck --body <file>` in your "
                   "worktree. It is the gate's pre-review check (conflicts with main, workflow grant, class section, the "
-                  "5-file rule) without the slow gates. Fix everything it lists first (over the cap: keep the first "
-                  "slice of 5 or fewer hand-written files and list the rest under Remaining slices), then open the PR "
+                  f"{FILE_CAP_RULE}) without the slow gates. Fix everything it lists first (over the cap: keep the first "
+                  f"slice of {FILE_CAP} or fewer hand-written files and list the rest under Remaining slices), then open the PR "
                   "with `--body-file <file>`. A PR it would fail costs a send-back run.\n")
 
 
@@ -2068,6 +2077,8 @@ def cmd_worker(a) -> int:
             prompt += checklist_note(issue)
         if not (repo or getattr(a, "repo", None) or getattr(a, "check_of", None) or pr):  # gitgalaxy, no PR yet
             prompt += SELFCHECK_NOTE
+        if not (repo or getattr(a, "repo", None) or getattr(a, "check_of", None)):  # every gitgalaxy run, fixes too
+            prompt += FILE_CAP_LAUNCH_NOTE
     if model not in WORKER_BUDGET:
         raise SystemExit(f"model must be one of {sorted(WORKER_BUDGET)}")
     with state_lock():
@@ -8804,10 +8815,10 @@ def rescue_task(n, branch: str | None, issue: int, loops: int, why: list[str]) -
             f"every review note and send-back reason, its CI failures and the earlier runs' reports "
             f"({RUNS}/{issue}-*/report.md). Then end your report with `## Rescue verdict: SAVE|SLICE|RESTART|OWNER` and "
             f"why. SAVE: the fix is tractable; do it now on the PR's branch (merge origin/main, never rebase; gates; "
-            f"push). SLICE: sound but too big (5-file rule); cut this PR to a first self-contained slice of <= 5 "
+            f"push). SLICE: sound but too big ({FILE_CAP_RULE}); cut this PR to a first self-contained slice of <= {FILE_CAP} "
             f"hand-written files, push, and list the rest under **Remaining slices**. RESTART: the approach is wrong; "
             f"close the PR with a comment saying why, then edit issue #{issue}: append `## Plan (Opus rescue of PR "
-            f"#{n})` with ordered steps, each one Sonnet-sized PR of <= 5 hand-written files with its own acceptance "
+            f"#{n})` with ordered steps, each one Sonnet-sized PR of <= {FILE_CAP} hand-written files with its own acceptance "
             f"check, the pitfalls the failed attempts hit, and what to reuse from the closed branch; list the same "
             f"steps under **Remaining slices**. OWNER: only for a ruling only the owner can make; ask one plain question. "
             f"There is no second rescue: if this fails again the PR goes to the owner.")
@@ -9952,7 +9963,9 @@ def model_tick(reasons: list[str], model: str, state: dict, b: dict, credit: dic
         "refreshed the PR snapshot and checked the box; don't redo those. Why this tick runs:\n"
         + "\n".join(f"- {r}" for r in reasons)
         + f"\nBox: {b.get('verdict')} free_slots {b.get('free_slots')} ({'; '.join(b.get('reasons', [])[:3])}).\n"
-        f"Spend: window ${window_usd(state):.0f} over {WINDOW_H}h; learned budget "
+        + (f"File cap: {FILE_CAP} hand-written files per PR (config `file_cap`; \"the file cap\" in the skill means this).\n"
+           if FILE_CAP else "File cap: off.\n")
+        + f"Spend: window ${window_usd(state):.0f} over {WINDOW_H}h; learned budget "
         f"{state.get('usage', {}).get('learned_budget_usd') or 'unknown'}"
         + (" -- pace is OFF (owner): ignore spend, fill free slots; a limit hit pauses churn until the reset by itself.\n"
            if state.get("usage", {}).get("pace") == "off" else
@@ -12635,7 +12648,7 @@ def main() -> int:
                     "(the item branches off main after it, e.g. it edits the same files)")
     qp.add_argument("--allow-workflows", action="store_true", help="owner allowed .github/workflows edits")
     qp.add_argument("--file-cap-exception", action="store_true",
-                    help="grant this item's PR an exception to the 5-file rule (the worker cannot grant its own)")
+                    help=f"grant this item's PR an exception to the {FILE_CAP_RULE} (the worker cannot grant its own)")
     qp.add_argument("--agy-step", type=int, help="agy ladder step of this item")
     qp.add_argument("--note", help="why (park)")
     qp.add_argument("--repo", choices=sorted(CRUCIBLE_REPOS), help="a step on this crucible repo (no gating CI)")
