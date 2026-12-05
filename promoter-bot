@@ -105,6 +105,15 @@ TICK_BUDGET = {"sonnet": 6, "opus": 15}
 TYPICAL_USD = {"haiku": 1.0, "sonnet": 6.0, "opus": 20.0}  # until the log has real runs
 WINDOW_H = 5
 SOFT_LAUNCHES_PER_HOUR = 3
+# Owner 2026-12-05: every setting lives in ONE place. Worker caps are state keys (`churn config`); these are their
+# defaults and the allowed range, read only through max_workers() / max_opus(). The bursts are EXTRA slots above them
+# (rate.workers_burst_extra / rate.opus_burst_extra), so raising a cap never silently disables its burst: the old
+# absolute rate.max_workers_burst = 3 did nothing once max_workers was 3, and had to be moved by hand with it.
+DEFAULT_MAX_WORKERS, DEFAULT_MAX_OPUS, WORKER_CAP_LIMIT = 2, 1, 4
+LEDGER_SHARE = 0.8  # pace "ledger": a launch fits while the window's spend + its own stays under this share of the budget
+HOLD_PRS_NEEDING_WORK = 3  # "finish those first": no new (non-PR) launch while this many churn PRs need work
+SENDBACK_RESUME_H = 1  # a send-back resumes the run's session only this soon after it finished (the prompt cache's life)
+AGY_REJECTS_TO_CLAUDE = 2  # REJECTs at one ladder step that route the step's agy items back to Claude
 TICK_TIMEOUT_S = 90 * 60
 WORKER_ENV = {
     "CHURN_RUN": "1",  # owner 2026-10-25: the focus is the owner's; `churn focus` edits refuse inside a tick or worker
@@ -406,13 +415,13 @@ def normalize_state(state: dict) -> list[str]:
             quarantine(key, state[key], "not an ISO time")
             state[key] = None
     try:
-        mw = _int(state.get("max_workers", 2))
-        if not 0 <= mw <= 4:
-            raise ValueError(f"max_workers {mw} outside 0..4")
+        mw = _int(state.get("max_workers", DEFAULT_MAX_WORKERS))
+        if not 0 <= mw <= WORKER_CAP_LIMIT:
+            raise ValueError(f"max_workers {mw} outside 0..{WORKER_CAP_LIMIT}")
         state["max_workers"] = mw
     except ValueError as e:
         quarantine("max_workers", state.get("max_workers"), str(e))
-        state["max_workers"] = 2
+        state["max_workers"] = DEFAULT_MAX_WORKERS
     for gone in ("promoted_issues", "line_partials", "refill"):  # retired 2026-10-25 (the focus replaced them)
         state.pop(gone, None)
     for key in ("agy", "features", "usage", "credit", "retro", "conflicts", "goal", "focus", "solver"):
@@ -422,16 +431,24 @@ def normalize_state(state: dict) -> list[str]:
     for gone in ("stage", "issues", "order"):  # goal stages: the focus replaced them 2026-10-25, dropped 2026-11-21
         (state.get("goal") or {}).pop(gone, None)
     try:
-        mo = _int(state.get("max_opus", 1))
-        if not 0 <= mo <= 4:
-            raise ValueError(f"max_opus {mo} outside 0..4")
+        mo = _int(state.get("max_opus", DEFAULT_MAX_OPUS))
+        if not 0 <= mo <= WORKER_CAP_LIMIT:
+            raise ValueError(f"max_opus {mo} outside 0..{WORKER_CAP_LIMIT}")
         state["max_opus"] = mo
     except ValueError as e:
         quarantine("max_opus", state.get("max_opus"), str(e))
-        state["max_opus"] = 1
+        state["max_opus"] = DEFAULT_MAX_OPUS
     if not isinstance(state["usage"].get("rate", {}), dict):
         quarantine("usage.rate", state["usage"]["rate"], "not an object")
         state["usage"]["rate"] = {}
+    # 2026-12-05: absolute burst ceilings became extras above the caps; same effective ceiling, one-time conversion
+    rate = state["usage"].get("rate") or {}
+    for old, new, base in (("max_workers_burst", "workers_burst_extra", state["max_workers"]),
+                           ("max_opus_burst", "opus_burst_extra", state["max_opus"])):
+        if old in rate:
+            with contextlib.suppress(ValueError, TypeError):
+                rate.setdefault(new, max(0, _int(rate[old]) - base))
+            rate.pop(old)
     state["quarantine"] = qz[-50:]
     if not state["quarantine"]:
         state.pop("quarantine")
@@ -1152,8 +1169,8 @@ def pace_allows(state: dict, model: str) -> tuple[bool, str]:
         return True, f"window ${win:.0f}, pace off"
     if budget:
         need = typical_usd(state, model)
-        ok = win + need <= 0.8 * budget
-        return ok, f"window ${win:.0f} + {model} ${need:.0f} vs 80% of ${budget:.0f}"
+        ok = win + need <= LEDGER_SHARE * budget
+        return ok, f"window ${win:.0f} + {model} ${need:.0f} vs {LEDGER_SHARE:.0%} of ${budget:.0f}"
     recent = [r for r in usage.get("launches", []) if (t := parse_iso(r)) and t > now() - dt.timedelta(hours=1)]
     ok = len(recent) < SOFT_LAUNCHES_PER_HOUR
     return ok, f"window ${win:.0f}, no learned budget: {len(recent)}/{SOFT_LAUNCHES_PER_HOUR} launches this hour"
@@ -1164,14 +1181,23 @@ def pace_allows(state: dict, model: str) -> tuple[bool, str]:
 # block as 2 workers, at a higher $/PR. The rate pace sizes launches to the money left in the CURRENT session block
 # (blocks run WINDOW_H hours from a reset), counting what live workers will still bill, so the block lasts until its
 # reset. It also shifts priority: an item that doesn't fit steps aside for the next one that does (lane and tier
-# order otherwise kept), and late in a block with budget to spare, Opus items go first and up to max_opus_burst run.
+# order otherwise kept), and late in a block with budget to spare, Opus items go first and up to max_opus + opus_burst_extra run.
 DEFAULT_RATE_USD_H = {"haiku": 3.0, "sonnet": 10.0, "opus": 30.0}  # until the log has timed runs
-RATE_DEFAULT = {"headroom": 0.9, "max_opus_burst": 2, "surplus_hours": 2.0, "surplus_share": 0.3, "max_workers_burst": 3}
+RATE_DEFAULT = {"headroom": 0.9, "opus_burst_extra": 1, "surplus_hours": 2.0, "surplus_share": 0.3, "workers_burst_extra": 1}
 MODEL_RANK = {"haiku": 0, "sonnet": 1, "opus": 2}
 
 
 def rate_cfg(state: dict) -> dict:
     return {**RATE_DEFAULT, **(state.get("usage", {}).get("rate") or {})}
+
+
+def max_workers(state: dict) -> int:
+    """The Claude worker cap (state.max_workers): the only reader, so its default lives in one place."""
+    return int(state.get("max_workers", DEFAULT_MAX_WORKERS))
+
+
+def max_opus(state: dict) -> int:
+    return int(state.get("max_opus", DEFAULT_MAX_OPUS))
 
 
 def run_span(e: dict) -> tuple[dt.datetime, dt.datetime] | None:
@@ -1282,7 +1308,7 @@ def rate_plan(state: dict, at: dt.datetime | None = None) -> dict | None:
         mode = "tight"
     else:
         mode = "steady"
-    opus_cap = int(cfg["max_opus_burst"]) if mode == "surplus" else int(state.get("max_opus", 1))
+    opus_cap = max_opus(state) + (int(cfg["opus_burst_extra"]) if mode == "surplus" else 0)
     live_opus = sum(1 for r in live if r.get("model") == "opus")
     why = (f"pace rate {mode}: block ends {iso(end) if end else '?'} ({left_h:.1f} h left), spent ${spent:.0f} + "
            f"committed ${committed:.0f} vs {float(cfg['headroom']):.0%} of ${float(budget):.0f} -> room ${room:.0f}; "
@@ -1294,20 +1320,20 @@ def rate_plan(state: dict, at: dt.datetime | None = None) -> dict | None:
 
 def worker_cap(state: dict, plan: dict | None, models: list[str]) -> int:
     """Claude workers allowed for this set of models (the live ones + the one about to start). Owner 2026-10-16: 2
-    Sonnet or 1 Sonnet + 1 Opus (state.max_workers); a third (rate.max_workers_burst) only with no Opus in the set and
+    Sonnet or 1 Sonnet + 1 Opus (state.max_workers); rate.workers_burst_extra more only with no Opus in the set and
     only while the block can carry the set's measured burn until the reset, or in a surplus block."""
-    base = int(state.get("max_workers", 2))
+    base = max_workers(state)
     if not plan or "opus" in models:
         return base
     if plan["mode"] == "surplus" or sum(plan["rate"].get(m, 10.0) for m in models) <= plan["sustain"]:
-        return max(base, int(rate_cfg(state)["max_workers_burst"]))
+        return base + int(rate_cfg(state)["workers_burst_extra"])
     return base
 
 
 def slot_ceiling(state: dict, plan: dict | None) -> int:
     """The most Claude workers any mix may reach (the box and worker_cap decide the rest)."""
-    base = int(state.get("max_workers", 2))
-    return max(base, int(rate_cfg(state)["max_workers_burst"])) if plan else base
+    base = max_workers(state)
+    return base + int(rate_cfg(state)["workers_burst_extra"]) if plan else base
 
 
 def live_opus_count(state: dict) -> int:
@@ -1326,7 +1352,7 @@ def budget_picks(state: dict, snap: dict | None, mode: str, n: int, plan: dict |
     aside for the next one that does; in a surplus block Opus items go first within their lane and tier."""
     room = plan["room"] if plan else float("inf")
     opus = plan["live_opus"] if plan else live_opus_count(state)
-    cap = plan["opus_cap"] if plan else int(state.get("max_opus", 1))
+    cap = plan["opus_cap"] if plan else max_opus(state)
     queue = state.get("queue", [])
     slot_models = [r.get("model", "sonnet") for r in claude_slot_holders(state)]
     out, taken = [], set()
@@ -1783,7 +1809,7 @@ def slot_free(state: dict, b: dict) -> bool:
     """A worker could start now by the box's measure (worker_slots), so a quiet pass is the queue's doing. 2026-10-28:
     the quiet line and idle_streak still tested GREEN after #77, so on nyx a slot idle at load 0.2 logged only "all 1
     heavy slots held" and never the idle causes (the queue was starved: waits and owner rulings)."""
-    return worker_slots(b, len(claude_slot_holders(state)), int(state.get("max_workers", 2))) > 0
+    return worker_slots(b, len(claude_slot_holders(state)), max_workers(state)) > 0
 
 
 # ---------------------------------------------------------------- workers
@@ -2113,13 +2139,13 @@ def cmd_worker(a) -> int:
             credit = True
         if not a.force and not backfill and not credit and len(live) >= cap:
             raise SystemExit(f"{len(live)} Claude worker(s) already running (cap {cap} for this mix: state.max_workers, or "
-                             "rate.max_workers_burst with no Opus while the block can carry it); --force to override")
+                             "rate.workers_burst_extra with no Opus while the block can carry it); --force to override")
         # A send-back finishes work in hand: never capped. Approving a held plan starts the implementation: capped.
         if model == "opus" and not a.force and not credit and (not resume_of or resume_of.get("status") == "plan-held"):
-            ocap = plan["opus_cap"] if plan else int(state.get("max_opus", 1))
+            ocap = plan["opus_cap"] if plan else max_opus(state)
             if live_opus_count(state) >= ocap:
                 raise SystemExit(f"{live_opus_count(state)} Opus worker(s) already running (opus cap {ocap}: "
-                                 f"state.max_opus, or max_opus_burst late in a block with budget left); --force to override")
+                                 f"state.max_opus, + rate.opus_burst_extra late in a block with budget left); --force to override")
         cores = ci_cfg(state)["backfill_cores" if state.get("ci_mode") == "busy" else "backfill_calm_cores"]
         quota = f"{int(cores) * 100}%" if backfill else ""  # calm: GitHub runs are back, leave the box more cores
         plan_default = state.get("features", {}).get("plan_first", False)
@@ -2567,7 +2593,7 @@ def credit_lane(b: dict, snap: dict, plan_paused: bool, dry_run: bool = False) -
     x, spec = credit_pick(state, snap, cfg)
     if x is None:
         return []
-    if not x.get("pr") and len(prs_needing_work(snap, claude_slot_holders(state), state)) >= 3:
+    if not x.get("pr") and len(prs_needing_work(snap, claude_slot_holders(state), state)) >= HOLD_PRS_NEEDING_WORK:
         return []  # the gate's "finish those first" hold
     budget = round(min(WORKER_BUDGET[cfg["model"]],
                        credit_balance(state)["balance"] - credit_committed(state) - float(cfg["floor_usd"])), 2)
@@ -3060,7 +3086,7 @@ def conflict_lane(b: dict, snap: dict, dry_run: bool = False) -> list[str]:
     if worker_slots(b, len(claude_slot_holders(state)), slot_ceiling(state, rate_plan(state))) <= 0:
         return []
     cfg = conflict_cfg(state)
-    if cfg["model"] == "opus" and live_opus_count(state) >= int(state.get("max_opus", 1)):
+    if cfg["model"] == "opus" and live_opus_count(state) >= max_opus(state):
         return []
     days = float(cfg["every_days"])
     previous = conflict_previous()
@@ -4470,7 +4496,7 @@ def reap(state: dict) -> list[dict]:
             + "\n"
             + (f"\n## Plan held: file overlap with a live worker\n```\n{(rd / 'plan_held').read_text()}\n```\n"
                f"Plan: {rd / 'plan.md'}; impact: {rd / 'plan.json'}. Approve with `churn send-back {rid} \"Plan approved: "
-               "implement it\"` (session is warm for ~1 h), or requeue.\n" if held else "")
+               f"implement it\"` (session is warm for ~{SENDBACK_RESUME_H} h), or requeue.\n" if held else "")
             + (f"\nPlanned first: plan {rd / 'plan.md'}, impact {rd / 'plan.json'}\n" if meta.get("plan") and not held else "")
             + (f"\n## Permission denials\n```\n{json.dumps(denials, indent=1)[:4000]}\n```\n" if denials else "")
             + (f"\n## stderr (tail)\n```\n{err[-2000:]}\n```\n" if err.strip() and status != 'done' else "")
@@ -5170,10 +5196,10 @@ def yield_backfill(state: dict, snap: dict | None, b: dict, stop=None, mode: str
         return []
     rest = {**state, "queue": [q for q in state.get("queue", []) if q.get("lane") != "backfill"]}
     _, x = pick_item(rest, snap, mode)  # busy: only PR fixes and the ci lane; calm: normal items too
-    if x is None or worker_slots(b, len(claude_slot_holders(state)), int(state.get("max_workers", 2))):
+    if x is None or worker_slots(b, len(claude_slot_holders(state)), max_workers(state)):
         return []
     priority = bool(x.get("pr")) or x.get("lane") == "ci"
-    if not priority and len(prs_needing_work(snap or {}, claude_slot_holders(state), state)) >= 3:
+    if not priority and len(prs_needing_work(snap or {}, claude_slot_holders(state), state)) >= HOLD_PRS_NEEDING_WORK:
         return []  # the gate would hold that normal item anyway ("finish those first")
     return preempt_backfill(state, "calm", stop, why=f"{'priority' if priority else 'normal'} work waits: #{x['issue']}"
                             + (f" (PR fix for #{x['pr']})" if x.get("pr") else " (ci lane)" if priority else ""),
@@ -6105,7 +6131,7 @@ def watchdog_checks(gh_ok=None, timer_active=None, state=None) -> list[tuple[str
     age = (time.time() - HEARTBEAT.stat().st_mtime) / 60 if HEARTBEAT.exists() else None
     if age is not None and age > WATCHDOG_STALE_MIN:
         out.append(("stale", f"churn: no gate tick for {age / 60:.1f} h",
-                    "The tick timer runs every 10 min. Check `systemctl --user status churn-tick.timer churn-tick.service`."))
+                    f"The tick timer runs every {tick_period_s() // 60} min. Check `systemctl --user status churn-tick.timer churn-tick.service`."))
     timer_active = timer_active if timer_active is not None else (
         run(["systemctl", "--user", "is-active", "churn-tick.timer"]).stdout.strip() == "active")
     if not timer_active:
@@ -6141,7 +6167,7 @@ def work_stop_reasons(state: dict, b: dict | None, snap: dict | None) -> list[st
         out.append(f"workers_paused: {state['workers_paused']}")
     if (fs := state.get("fail_streak")) and fs.get("n"):
         out.append(f"{fs['n']} workers failed in a row")
-    if int(state.get("max_workers", 2)) < 1:
+    if max_workers(state) < 1:
         out.append("max_workers is 0")
     if b and b.get("verdict") != "GREEN":
         out.append(f"box {b.get('verdict')}: " + "; ".join(b.get("reasons", []))[:300])
@@ -6222,7 +6248,7 @@ def rescue_blockers(state: dict, b: dict | None) -> list[str]:
         out.append(f"workers_paused: {state['workers_paused']}")
     if state.get("offline"):
         out.append("offline")
-    if int(state.get("max_workers", 1)) < 1:
+    if max_workers(state) < 1:
         out.append("max_workers 0")
     if b and b.get("verdict") == "RED":
         out.append("box RED")
@@ -6268,7 +6294,7 @@ Owner's working assumptions: work is better than no work; recent owner goals bea
 2. Unblock, cheapest first: an expired or moot wait (`churn queue wait`/`rm`); a focus issue with no queued next step
    (queue its next checklist line with `churn queue add --issue N --task ...`); a gate error (run `churn tick --dry-run`
    and quote the traceback). If the focus itself has no launchable work, open filler for yourself
-   (`churn focus filler --hours <=12 --max <={RESCUE_FILLER_MAX} --reason "..."`) and queue up to {FILLER_QUEUE_MAX}
+   (`churn focus filler --hours <={FILLER_HOURS_MAX} --max <={RESCUE_FILLER_MAX} --reason "..."`) and queue up to {FILLER_QUEUE_MAX}
    one-PR items with `churn queue add --filler --issue N --task ...`, chosen by the priorities below. Read each issue
    first (`gh issue view N -R {REPO}`): open, unclaimed by another host, not an epic, a slice one PR can land.
 3. Launch: run `churn tick` and confirm in `churn status` that a worker is running. If the box or CI admission holds
@@ -6421,7 +6447,7 @@ def poll_changes(watched: list[int], open_prs: list[dict], snap: dict) -> dict[s
 
 
 def cmd_poll(a) -> int:
-    """#19: between the 10-min gate ticks, look at the watched PRs with ONE gh call (every 2 min, churn-poll.timer) and
+    """#19: between the gate ticks (tick_period_s), look at the watched PRs with ONE gh call (every 2 min, churn-poll.timer) and
     start the gate at once when one changed: a red check the shepherd labelled needs-fix, a push, a merge. The gate
     then queues and launches the fix with no model tick, so a red check waits ~2 min, not up to 10, for its fix."""
     state = load_state()
@@ -7641,7 +7667,7 @@ def focus_alerts(state: dict, snap: dict | None, launched: list[str]) -> list[st
     f = focus_cfg(state)
     name = f.get("name") or "the focus"
     live = claude_slot_holders(state)
-    free = len(live) < int(state.get("max_workers", 1))
+    free = len(live) < max_workers(state)
     held = (t := parse_iso(state.get("paused_until"))) and t > now()  # a limit / offline pause: not starvation
     # focus work that exists but waits on CI admission, the box or the pace is not starvation: filler would wait too.
     # 2026-10-28: a free slot beside live focus workers starves too. Requiring no live focus work kept nyx at 2 of 3
@@ -8042,11 +8068,11 @@ def gate(state: dict, b: dict, force: list[str], needs: dict[str, str] | None = 
             m = x.get("model", "sonnet")
             log(f"launch held by pace: next #{x['issue']} ({m}"
                 + (f", ~${plan['cost'][m]:.0f} in this block" if plan else "") + "): "
-                + (plan["why"] if plan else f"opus {live_opus_count(state)}/{state.get('max_opus', 1)}"), quiet=True)
+                + (plan["why"] if plan else f"opus {live_opus_count(state)}/{max_opus(state)}"), quiet=True)
         if item and item.get("lane") != "backfill" and not worker_slots(b, len(live), slot_ceiling(state, plan)):
             item = None  # the extra slot above is for backfill only
         open_prs = [n for n in prs_needing_work(snap or {}, live, state) if not (item and item.get("pr") == int(n))]
-        if free and item and not item.get("pr") and item.get("lane") != "backfill" and len(open_prs) >= 3:
+        if free and item and not item.get("pr") and item.get("lane") != "backfill" and len(open_prs) >= HOLD_PRS_NEEDING_WORK:
             log(f"launch held: {len(open_prs)} churn PRs need work ({', '.join('#' + n for n in open_prs)}); "
                 "finish those first", quiet=True)
             item = None
@@ -9536,7 +9562,7 @@ def lanes(b: dict, snap: dict, claude_paused: bool, dry_run: bool = False) -> li
     cfg = agy_cfg(state)
     if not claude_paused:
         for e in [e for e in state.get("reports_pending", []) if auto_checkable(e)]:
-            if worker_slots(b, len(live_claude), int(state.get("max_workers", 2))) <= 0:
+            if worker_slots(b, len(live_claude), max_workers(state)) <= 0:
                 break
             meta = json.loads((RUNS / e["run_id"] / "meta.json").read_text())
             did.append(f"checker for {e['run_id']}")
@@ -9558,7 +9584,7 @@ def lanes(b: dict, snap: dict, claude_paused: bool, dry_run: bool = False) -> li
                  and in_focus(state, q)
                  and not blocked_by(q, snap) and not waiting(q)), None)
     if (item and cfg["enabled"] and not (paused and now() < paused) and len(live_agy) < cfg["max_running"]
-            and b.get("verdict") == "GREEN" and b.get("free_slots", 0) >= 1 and len(prs_needing_work(snap, live_claude, state)) < 3):
+            and b.get("verdict") == "GREEN" and b.get("free_slots", 0) >= 1 and len(prs_needing_work(snap, live_claude, state)) < HOLD_PRS_NEEDING_WORK):
         did.append(f"agy worker for #{item['issue']}")
         if not dry_run:
             with contextlib.redirect_stdout(open(os.devnull, "w")):
@@ -9729,7 +9755,7 @@ def recover_item(state: dict, r: dict, meta: dict, status: str) -> dict | None:
             **({"scope": r["scope"]} if r.get("scope") else {})}
 
 
-WARM_RESUME_MIN = 55  # a run finished this recently resumes inside the 1 h prompt cache (send-back's limit is 60)
+WARM_RESUME_MIN = SENDBACK_RESUME_H * 60 - 5  # resume inside the prompt cache, with 5 min to spare
 
 
 def direct_spec(state: dict, snap: dict, x: dict) -> dict | None:
@@ -9853,7 +9879,7 @@ def direct_launches(b: dict, snap: dict, dry_run: bool = False) -> list[str]:
             continue  # a live run already has this PR (#20): the next pick may still go
         if x.get("lane") != "backfill" and not worker_slots(b, len(live) + len(did), slot_ceiling(state, plan)):
             break
-        if not x.get("pr") and x.get("lane") != "backfill" and len(prs_needing_work(snap, live, state)) >= 3:
+        if not x.get("pr") and x.get("lane") != "backfill" and len(prs_needing_work(snap, live, state)) >= HOLD_PRS_NEEDING_WORK:
             break  # gate's "finish those first" hold
         ok, _ = (True, "") if plan else pace_allows(state, x.get("model", "sonnet"))
         if not ok:
@@ -9929,7 +9955,7 @@ def note_box(state: dict, b: dict) -> None:
                cooldown_h=24, tags="hourglass")
 
 
-TICK_CLI = """NEVER edit churn-state.json yourself (not with Edit/Write, python or jq): change state ONLY with these
+TICK_CLI = f"""NEVER edit churn-state.json yourself (not with Edit/Write, python or jq): change state ONLY with these
 (each validates and logs; the gate quarantines anything malformed):
 - `churn review done <run_id> [--note ...]`             a reviewed report leaves reports_pending (no PR: note goes on the issue)
 - `churn pr watch <n> --issue <i> [--head <sha>]`       watch a PR (a worker's new draft PR)
@@ -9939,18 +9965,42 @@ TICK_CLI = """NEVER edit churn-state.json yourself (not with Edit/Write, python 
    issue-closure decision: --closed when it closed; when it stays open, --next queues that slice at the front, and
    without it an open core issue gets a generic next slice)
 - `churn pr flake <n> --head <sha> --note ...`  after you rerun a red that is a CI flake: the gate queues no fix for
-   that PR until its head changes or 2 h pass (then drop the PR-fix item with `churn queue rm`)
+   that PR until its head changes or {FLAKE_HOURS} h pass (then drop the PR-fix item with `churn queue rm`)
 - `churn queue wait --index <k> --worker <churn run id> | --run <actions run id> | --minutes <m> --note ...`  when the
    gate names a launch you decline because it waits on something: record it ONCE. Waiting on a live worker (same estate,
    same files) is `--worker <its run id>`: it releases the moment that run ends, never a guessed timer. A focus item's
-   bare `--minutes` is capped at 30. Hold only the item that collides: a block in one estate never holds another
+   bare `--minutes` is capped at {FOCUS_WAIT_MAX_MIN}. Hold only the item that collides: a block in one estate never holds another
    estate's slice (owner 2026-10-27: "all we do is stop work")
 - `churn queue add --issue <i> --task ... [--front] [--model m] [--backend agy] [--pr <n>] [--after-pr <n> ...]
    [--allow-workflows] [--agy-step <s>] [--needs-owner]`;  `churn queue park --index <k> --note ...`;  `churn queue rm --index <k>`
 - `churn agy result --issue <i> --step <s> --verdict PASS|FIXED|REJECT [--pr <n>] [--denials k] [--notes ...]`
-   after every agy checker review (two REJECTs at a step route that step's agy items back to Claude by themselves)
+   after every agy checker review ({AGY_REJECTS_TO_CLAUDE} REJECTs at a step route that step's agy items back to Claude by themselves)
 The daily scorecard is written by the gate itself; don't write a daily summary.
 """
+
+
+def live_settings(state: dict) -> str:
+    """Owner 2026-12-05: every setting is set in ONE place. The skill names these and never states their numbers; each
+    tick's status lists the live values, generated from the constants and state the code itself uses."""
+    rate, exp, ci = rate_cfg(state), exp_cfg(state), ci_cfg(state)
+    rows = [
+        ("max_workers", max_workers(state)), ("rate.workers_burst_extra", rate["workers_burst_extra"]),
+        ("max_opus", max_opus(state)), ("rate.opus_burst_extra", rate["opus_burst_extra"]),
+        ("pace", (state.get("usage") or {}).get("pace") or "ledger"), ("tick_period_min", tick_period_s() // 60),
+        ("file_cap", FILE_CAP or "off"), ("window_h", WINDOW_H), ("soft_launches_per_hour", SOFT_LAUNCHES_PER_HOUR),
+        ("ledger_share", LEDGER_SHARE), ("plan_share", PLAN_SHARE), ("rate.headroom", rate["headroom"]),
+        ("rate.surplus_hours", rate["surplus_hours"]), ("rate.surplus_share", rate["surplus_share"]),
+        ("stall_after_ticks", STALL_AFTER), ("red_main_alert_h", RED_MAIN_ALERT_H),
+        ("hold_prs_needing_work", HOLD_PRS_NEEDING_WORK), ("sendback_resume_h", SENDBACK_RESUME_H),
+        ("agy_rejects_to_claude", AGY_REJECTS_TO_CLAUDE), ("rescue_at", RESCUE_AT), ("stale_behind", STALE_BEHIND),
+        ("starve_passes", STARVE_PASSES), ("filler_max", FILLER_MAX), ("filler_queue_max", FILLER_QUEUE_MAX),
+        ("filler_hours_max", FILLER_HOURS_MAX), ("prereq_max", PREREQ_MAX), ("wait_max_h", WAIT_MAX_H),
+        ("focus_wait_max_min", FOCUS_WAIT_MAX_MIN), ("flake_hours", FLAKE_HOURS),
+        ("experiment.budget_usd", exp["budget_usd"]), ("experiment.per_30d", exp["per_30d"]),
+        ("ci.backfill_idle_ticks", ci.get("backfill_idle_ticks")),
+    ]
+    return ("Live settings (the skill names these; the values are only here): "
+            + ", ".join(f"{k} {v}" for k, v in rows) + ".\n")
 
 
 def model_tick(reasons: list[str], model: str, state: dict, b: dict, credit: dict | None = None) -> dict:
@@ -9965,6 +10015,7 @@ def model_tick(reasons: list[str], model: str, state: dict, b: dict, credit: dic
         + f"\nBox: {b.get('verdict')} free_slots {b.get('free_slots')} ({'; '.join(b.get('reasons', [])[:3])}).\n"
         + (f"File cap: {FILE_CAP} hand-written files per PR (config `file_cap`; \"the file cap\" in the skill means this).\n"
            if FILE_CAP else "File cap: off.\n")
+        + live_settings(state)
         + f"Spend: window ${window_usd(state):.0f} over {WINDOW_H}h; learned budget "
         f"{state.get('usage', {}).get('learned_budget_usd') or 'unknown'}"
         + (" -- pace is OFF (owner): ignore spend, fill free slots; a limit hit pauses churn until the reset by itself.\n"
@@ -9972,7 +10023,7 @@ def model_tick(reasons: list[str], model: str, state: dict, b: dict, credit: dic
            f" -- {plan['why']}. The gate already sized the launches to this block: launch exactly what it named.\n"
            if (plan := rate_plan(state)) else ".\n")
         + f"Claude workers running: {sum(1 for r in state.get('running', []) if r.get('run_id') and r.get('backend') != 'agy' and r.get('lane') != 'credit')} "
-        f"of {state.get('max_workers', 2)} (agy-lane runs: {sum(1 for r in state.get('running', []) if r.get('backend') == 'agy')}, "
+        f"of {max_workers(state)} (agy-lane runs: {sum(1 for r in state.get('running', []) if r.get('backend') == 'agy')}, "
         "they do NOT count toward the cap).\n"
     )
     if credit:
@@ -11085,7 +11136,7 @@ def api_day(day: dt.date, quota_log: Path | None = None, calls_log: Path | None 
 
 # Owner 2026-10-30: the dashboard shows the limit in force each day. Several limits can apply at once, so each minute
 # gets one: the first thing that, if removed, would start another worker. Launches only: with every slot full this says
-# code-gen even when merges are stuck behind CI. A log reading stands for at most IDLE_TICK_CAP_S.
+# code-gen even when merges are stuck behind CI. A log reading stands for at most one tick period.
 LIMIT_PACE_S = 5 * 60  # a pace hold stands for one tick
 
 
@@ -11125,7 +11176,7 @@ def limits_day(lo: dt.datetime, hi: dt.datetime, events: list[tuple[dt.datetime,
             return "tokens"
         t = lo + dt.timedelta(minutes=minute)
         q = latest(quiet, t)
-        if not q or (t - q[0]).total_seconds() > IDLE_TICK_CAP_S:
+        if not q or (t - q[0]).total_seconds() > tick_period_s():
             return "unknown"
         _, box, running, why = q
         if running >= max_workers:
@@ -11176,7 +11227,7 @@ def factory(day: dt.date, state: dict, log_text: str, quiet_text: str, merged_pr
         if lo <= a < hi:
             starts[k] += 1
     worked = sum(hours.values())
-    slot_h = int(state.get("max_workers", 2)) * (hi - lo).total_seconds() / 3600
+    slot_h = max_workers(state) * (hi - lo).total_seconds() / 3600
     every = _log_events(log_text, quiet_text)
     events = [(t, x) for t, x in every if lo <= t < hi]
     holds = {k: sum(1 for _, x in events if x.startswith(p)) for k, p in HOLDS}
@@ -11198,9 +11249,9 @@ def factory(day: dt.date, state: dict, log_text: str, quiet_text: str, merged_pr
     if since:
         busy_h += (hi - since).total_seconds() / 3600
     idle = [(t, x) for t, x in events if (m := re.match(r"quiet \(box GREEN.*?; (\d+) running", x))
-            and int(m.group(1)) < int(state.get("max_workers", 2))]
+            and int(m.group(1)) < max_workers(state)]
     times = sorted(t for t, _ in events)
-    idle_h = sum(min((next((u for u in times if u > t), hi) - t).total_seconds(), IDLE_TICK_CAP_S) for t, _ in idle) / 3600
+    idle_h = sum(min((next((u for u in times if u > t), hi) - t).total_seconds(), tick_period_s()) for t, _ in idle) / 3600
     causes: collections.Counter = collections.Counter()  # ticks each cause was present (2026-10-16 on)
     blockers: collections.Counter = collections.Counter()  # ticks each PR blocked queue items
     for _, x in idle:
@@ -11217,7 +11268,7 @@ def factory(day: dt.date, state: dict, log_text: str, quiet_text: str, merged_pr
     return {
         "worker_hours": {k: round(v, 2) for k, v in hours.items()},
         "new_work_share": round(hours["new_work"] / worked, 3) if worked else None,
-        "slot_use": round(worked / slot_h, 3) if slot_h else None, "max_workers": int(state.get("max_workers", 2)),
+        "slot_use": round(worked / slot_h, 3) if slot_h else None, "max_workers": max_workers(state),
         "loops_per_merged_pr": round(loops / len(merged_prs), 2) if merged_prs else None, "loop_runs": loops,
         "precheck": {"sent_back": sum(1 for _, x in events if x.startswith("precheck sent back")),
                      "passed": sum(1 for _, x in events if x.startswith("precheck ") and x.endswith(": pass")),
@@ -11227,7 +11278,7 @@ def factory(day: dt.date, state: dict, log_text: str, quiet_text: str, merged_pr
         "idle_hours": round(idle_h, 2), "idle_causes": dict(causes.most_common()),
         "idle_blockers": dict(blockers.most_common(5)),
         "review_wait_min_median": _median(waits), "pr_open_to_merge_h_median": _median(ages),
-        "api": api_day(day), "limits": limits_day(lo, hi, every, int(state.get("max_workers", 2))),
+        "api": api_day(day), "limits": limits_day(lo, hi, every, max_workers(state)),
     }
 
 
@@ -11533,7 +11584,27 @@ def scorecard_md(c: dict) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-IDLE_TICK_CAP_S = 30 * 60  # an idle tick stands for the time to the next logged event, at most one timer period
+# The tick period has ONE source, the systemd timer (churn-tick.timer). 2026-12-05: this was a constant 30 min while
+# the timer ran every 10, so an idle tick stood for up to three periods and idle_hours read high.
+TICK_TIMER = "churn-tick.timer"
+DEFAULT_TICK_PERIOD_S = 600
+_TICK_PERIOD: list[int] = []
+
+
+def tick_period_s() -> int:
+    """The gate's tick period in seconds, read from the timer's OnCalendar (`*:00/10` -> 600); the default when the
+    timer can't be read (no systemd, a spec this doesn't parse)."""
+    if not _TICK_PERIOD:
+        period = DEFAULT_TICK_PERIOD_S
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = getattr(run(["systemctl", "--user", "show", TICK_TIMER, "-p", "TimersCalendar", "--value"], timeout=10),
+                          "stdout", "")
+            if m := re.search(r"OnCalendar=[^;]*?\*:\d+/(\d+)", out or ""):
+                period = int(m.group(1)) * 60
+        _TICK_PERIOD.append(period)
+    return _TICK_PERIOD[0]
+
+
 FACTORY = H / "factory-metrics.json"
 DASH_REPO, DASH_BRANCH, DASH_FILE = _CFG.get("dashboard_repo", f"{ORG}/squid-bot"), "dashboard", "factory.json"
 FACTORY_PACE_S, FACTORY_RETRY_S = 60, 90  # `churn factory --days N`: GitHub search allows 30 calls a minute
@@ -11826,7 +11897,7 @@ def backfill_limits(days: list[dt.date], push: bool) -> int:
             print(f"{day}: not recorded, skipped")
             continue
         lo = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
-        row["limits"] = limits_day(lo, min(lo + dt.timedelta(days=1), now()), every, int(row.get("max_workers") or 2))
+        row["limits"] = limits_day(lo, min(lo + dt.timedelta(days=1), now()), every, int(row.get("max_workers") or DEFAULT_MAX_WORKERS))
         print(f"{day}: {row['limits']['minutes']}")
     FACTORY.write_text(json.dumps(data, indent=1, sort_keys=True))
     return 0 if not push or push_factory(data) else 1
@@ -11945,7 +12016,7 @@ def cmd_status(a) -> int:
               f"{lw[len(lw) // 2] if lw else '?'} min (n={len(lw)}); last fast cut "
               f"{(state.get('ci_profile') or {}).get('fast_cut_at') or 'never'}")
     print(f"window ${window_usd(state):.2f} / {WINDOW_H}h; learned budget ${usage.get('learned_budget_usd')}; last model tick {state.get('last_model_tick')}")
-    print(f"pace: {usage.get('pace') or 'ledger'}; max_workers {state.get('max_workers', 2)}, max_opus {state.get('max_opus', 1)}")
+    print(f"pace: {usage.get('pace') or 'ledger'}; max_workers {max_workers(state)}, max_opus {max_opus(state)}")
     sy = state.get("sync") or {}
     print(f"promoter-bot: {sy.get('head', '?')} ({sy.get('behind', '?')} behind origin/main, checked {sy.get('checked', 'never')}"
           + (f", last update {sy['applied']}" if sy.get("applied") else "")
@@ -12335,7 +12406,7 @@ def cmd_agy_result(a) -> int:
                     "notes": (a.notes or "")[:300], "t": iso(now())})
         rejects = sum(1 for r in res if r.get("step") == a.step and r.get("verdict") == "REJECT")
         rerouted = []
-        if rejects >= 2:
+        if rejects >= AGY_REJECTS_TO_CLAUDE:
             for q in st.get("queue", []):
                 if q.get("backend") == "agy" and int(q.get("agy_step") or 0) >= a.step:
                     q.pop("backend")
@@ -12565,10 +12636,13 @@ def cmd_config(a) -> int:
             for p in path:
                 v = v.get(p) if isinstance(v, dict) else None
             dflt = RATE_DEFAULT.get(k[5:]) if k.startswith("rate.") else CI_ADMISSION_DEFAULT.get(k[3:]) \
-                if k.startswith("ci.") else {"max_workers": 2, "max_opus": 1, "pace": "ledger",
+                if k.startswith("ci.") else {"max_workers": DEFAULT_MAX_WORKERS, "max_opus": DEFAULT_MAX_OPUS, "pace": "ledger",
                                                                                           "core_reserve": CORE_RESERVE}.get(k)
             print(f"{k} = {v if v is not None else dflt}" + (" (default)" if v is None else ""))
         return 0
+    if a.key in ("rate.max_workers_burst", "rate.max_opus_burst"):
+        raise SystemExit(f"{a.key} was retired 2026-12-05: set rate.{'workers' if 'workers' in a.key else 'opus'}_burst_extra, "
+                         "the slots ABOVE the cap (so raising the cap keeps the burst)")
     if a.key not in CONFIG_KEYS or a.value is None:
         raise SystemExit(f"usage: churn config KEY VALUE; keys: {', '.join(CONFIG_KEYS)}")
     path, parse = CONFIG_KEYS[a.key]
@@ -12576,8 +12650,9 @@ def cmd_config(a) -> int:
         val = parse(a.value)
     except (ValueError, TypeError) as e:
         raise SystemExit(f"{a.key}: bad value {a.value!r} ({e})") from None
-    if a.key in ("max_workers", "max_opus", "core_reserve", "rate.max_opus_burst", "rate.max_workers_burst") and not 0 <= val <= 4:
-        raise SystemExit(f"{a.key} must be 0..4")
+    if a.key in ("max_workers", "max_opus", "core_reserve", "rate.opus_burst_extra", "rate.workers_burst_extra") \
+            and not 0 <= val <= WORKER_CAP_LIMIT:
+        raise SystemExit(f"{a.key} must be 0..{WORKER_CAP_LIMIT}")
     if a.key in ("rate.headroom", "rate.surplus_share") and not 0 < val <= 1:
         raise SystemExit(f"{a.key} must be in (0, 1]")
     with edit_state() as state:
@@ -12622,7 +12697,7 @@ def main() -> int:
     sb = sub.add_parser("send-back", help="resume a finished worker's session with a fix request")
     sb.add_argument("run_id")
     sb.add_argument("message")
-    sb.add_argument("--force", action="store_true", help="resume even if the run finished over 1 h ago")
+    sb.add_argument("--force", action="store_true", help=f"resume even if the run finished over {SENDBACK_RESUME_H} h ago")
     sub.add_parser("status")
     sp = sub.add_parser("steps", help="what a run has finished and what is left (git + its step journal)")
     sp.add_argument("run_id")
@@ -12824,8 +12899,8 @@ def main() -> int:
         if not prev.get("session_id"):
             raise SystemExit(f"{a.run_id} has no session id (not reaped yet, or it crashed)")
         fin = parse_iso(prev.get("finished"))
-        if fin and now() - fin > dt.timedelta(hours=1) and not a.force:
-            raise SystemExit(f"{a.run_id} finished {iso(fin)}, over 1 h ago: its prompt cache is gone and a resume re-bills "
+        if fin and now() - fin > dt.timedelta(hours=SENDBACK_RESUME_H) and not a.force:
+            raise SystemExit(f"{a.run_id} finished {iso(fin)}, over {SENDBACK_RESUME_H} h ago: its prompt cache is gone and a resume re-bills "
                              "the whole context (#4767). Start a fresh `churn worker` from its handoff note instead "
                              "(--force to resume anyway).")
         ns = argparse.Namespace(resume_run=a.run_id, message=a.message, force=False, plan=False)
