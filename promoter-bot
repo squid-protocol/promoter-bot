@@ -5889,6 +5889,14 @@ def stuck_workers(state: dict, procs: dict | None = None, transcript=session_tra
 
 BOT_PRS = H / "churn-bot-prs.json"  # what tend_bot_prs did per bot PR: {n: {head, rerun, dispatched, paged}}
 BOT_PR_MAX_AGE_H = 24
+# 2026-12-06: the evidence-refresh bot PR #8564 sat red 19 days. Each rebuilt head paged once (~32 pages), no worker was
+# ever given the failure (its blocker, gitgalaxy#9122, was a `documentation` issue nothing promoted), and no page said
+# that a stuck refresh blocks every PyPI release. Now a bot PR still red after its rerun gets one fix issue (kept across
+# rebuilds) that queue_bot_pr_red puts at the top of the queue, and a bot PR open longer than BOT_PR_STUCK_H pages once a
+# day, naming that issue and, for the evidence refresh, what gitgalaxy's release gate says now.
+BOT_PR_STUCK_H = 24
+BOT_PR_RED_TITLE = "Bot PR is red"
+RELEASE_GATE = "tests/tools/release_evidence_gate.py"  # gitgalaxy's publish.yml gate (owns its own day limit)
 
 
 # 2026-11-10 (gitgalaxy#8215): the shepherd's `*/20` reconcile cron is its net for a check that finishes last and is no
@@ -5928,13 +5936,14 @@ def reconcile_nudge(state: dict, snap: dict | None, gh=None, sh=None) -> list[st
     return lines
 
 
-def tend_bot_prs(gh=None, sh=None) -> list[str]:
+def tend_bot_prs(gh=None, sh=None, open_issue=None, gate_probe=None) -> list[str]:
     """Bot PRs (a workflow's PR from a branch prefix in config `bot_prs`) have no worker and no shepherd label, so
     nothing looked after them: #5317 (evidence refresh) sat 13 h on 2026-10-17 after a 15.2 s timing flake failed
     ground-truth and blocked its auto-merge, then main moved and it conflicted. Per PR head, once each (owner
     2026-10-17): conflicting or older than BOT_PR_MAX_AGE_H -> dispatch its workflow on main (it rebuilds the PR from
     current main; skipped while a run is queued or running); a failed check -> rerun the failed jobs; still red after
-    that -> page the owner. Returns log lines."""
+    that -> page the owner and open one fix issue for a worker (queue_bot_pr_red); open over BOT_PR_STUCK_H -> a daily
+    page naming it. The issue closes when the bot PR is no longer open. Returns log lines."""
     prefixes = _CFG.get("bot_prs") or {}
     if not prefixes:
         return []
@@ -5950,8 +5959,12 @@ def tend_bot_prs(gh=None, sh=None) -> list[str]:
             continue
         n, head = pr["number"], pr["head"]["sha"]
         mem = seen.get(str(n)) or {}
-        mem = mem if mem.get("head") == head else {"head": head, "seen_at": iso(t)}
+        if mem.get("head") != head:  # a new head starts over, but keeps its fix issue (one per bot PR, not per head)
+            mem = {"head": head, "seen_at": iso(t), **{k: mem[k] for k in ("issue", "ref") if mem.get(k)}}
+        mem["ref"] = ref
         keep[str(n)] = mem
+        if (opened := parse_iso(pr.get("created_at"))) and (t - opened).total_seconds() / 3600 > BOT_PR_STUCK_H:
+            alert_stuck_bot_pr(n, ref, wf, (t - opened).total_seconds() / 3600, mem.get("issue"), gate_probe)
         if mem.get("dispatched"):
             continue  # its rebuild is on the way: a new head starts over
         full = gh(f"repos/{REPO}/pulls/{n}")
@@ -5997,13 +6010,99 @@ def tend_bot_prs(gh=None, sh=None) -> list[str]:
             lines.append(f"bot PR #{n}: reran the failed jobs once ({names})")
         elif not mem.get("paged") and all(r.get("run_attempt", 1) > 1 for r in failed):
             mem["paged"] = iso(t)
-            notify(f"bot-pr-{n}-{head[:8]}", f"churn: bot PR #{n} still red",
+            k = mem.get("issue")
+            if k and issue_closed(int(k), gh) is True:
+                k = None  # its last fix landed and the PR is red again: a new failure gets a new issue
+            if not k and (k := (open_issue or bot_pr_red_issue)(n, ref, names)):
+                mem["issue"] = k
+            fix = f" Fix issue #{k} is queued for a worker." if k else " No fix issue could be opened."
+            notify(f"bot-pr-{n}", f"churn: bot PR #{n} still red",
                    f"Bot PR #{n} ({ref}) is still red after one rerun: {names}. Its auto-merge stays blocked until "
-                   "that is fixed.", priority="high", tags="warning")
-            lines.append(f"bot PR #{n}: still red after a rerun; paged the owner")
+                   f"that is fixed.{fix}", priority="high", cooldown_h=24.0, tags="warning")
+            lines.append(f"bot PR #{n}: still red after a rerun; paged the owner" + (f", fix issue #{k}" if k else ""))
+    for gone, m in seen.items():
+        if gone not in keep and (k := m.get("issue")) and issue_closed(int(k), gh) is False:
+            if sh(["gh", "issue", "close", str(k), "-R", REPO, "--comment",
+                   f"Bot PR #{gone} is no longer open (merged or closed), so this is done."]).returncode == 0:
+                lines.append(f"bot PR #{gone} is gone: closed its fix issue #{k}")
+            else:
+                keep[gone] = m  # try again next pass
     with contextlib.suppress(OSError):
         BOT_PRS.write_text(json.dumps(keep))
     return lines
+
+
+def bot_pr_red_brief(n: int | str, ref: str, names: str, k: int | str) -> str:
+    return (f"Bot PR #{n} (branch `{ref}`) is still red after a rerun ({names}), so its auto-merge is blocked. Never "
+            f"push to the bot branch: it is rebuilt from main. Read its failures (`tests/tools/ci_digest.py {n}`) and "
+            f"fetch its data (`git fetch origin {ref}`). Then fix the cause on main in one PR that says `Fixes #{k}`. "
+            "The usual cause is a test the refreshed data breaks, such as a new mutation survivor with no stated "
+            "verdict: judge it (equivalent / unreachable / a real hole) and state it the way the ledger's other entries "
+            "are stated. A real hole is fixed or recorded per the evidence policy, never hidden. A flake is hardened, "
+            "not rerun. When the fix merges, churn rebuilds the bot PR. If the bot PR has merged or closed already, "
+            f"close #{k} with a comment and open no PR.")
+
+
+def bot_pr_red_issue(n: int | str, ref: str, names: str) -> int | None:
+    """Open the fix issue for red bot PR n; its number or None."""
+    body = (f"Bot PR #{n} (`{ref}`) is still red after one rerun of its failed checks: {names}.\n\n"
+            "Its auto-merge stays blocked until the cause is fixed on main. churn queues this issue for a worker (ci "
+            "lane) and closes it when the bot PR is no longer open.\n\n" + bot_pr_red_brief(n, ref, names, "this issue"))
+    r = run(["gh", "api", f"repos/{REPO}/issues", "-f", f"title={BOT_PR_RED_TITLE}: #{n} ({names})"[:200],
+             "-f", f"body={body}", "--jq", ".number"])
+    return int(r.stdout.strip()) if r.returncode == 0 and (r.stdout or "").strip().isdigit() else None
+
+
+def release_gate_status(root: Path | None = None) -> str | None:
+    """What gitgalaxy's release gate says at the churn-tools checkout (origin/main), in one line; None when the
+    checkout has no gate script or it cannot run. The day limit lives in that script, not here."""
+    script = (root or TOOLS) / RELEASE_GATE
+    if not script.is_file():
+        return None
+    try:
+        r = run([sys.executable, str(script)], cwd=str(root or TOOLS), timeout=120)
+    except Exception:  # noqa: BLE001 -- an alert must never take the gate down
+        return None
+    out = [x for x in (r.stdout or "").splitlines() if x.strip()]
+    fail = next((x for x in out if x.startswith("FAIL")), None)
+    return (f"Releases are BLOCKED: {fail}" if r.returncode else f"Releases can still publish: {out[0] if out else ''}")
+
+
+def alert_stuck_bot_pr(n: int, ref: str, wf: str, age_h: float, issue: int | None, gate_probe=None) -> bool:
+    """One high page a day for a bot PR open over BOT_PR_STUCK_H; for the evidence refresh, the release gate's verdict."""
+    gate = (gate_probe or release_gate_status)() if "evidence-refresh" in wf else None
+    msg = (f"Bot PR #{n} ({ref}) has been open {age_h:.0f} h and is not merging."
+           + (f" Fix issue #{issue} is queued." if issue else " No fix issue yet (opened after a red rerun).")
+           + (f" {gate}" if gate else ""))
+    return notify(f"bot-pr-stuck-{n}", f"churn: bot PR #{n} stuck {age_h:.0f} h", msg, priority="high",
+                  cooldown_h=24.0, tags="warning")
+
+
+def queue_bot_pr_red(state: dict, snap: dict | None = None, book: dict | None = None) -> list[str]:
+    """Each fix issue tend_bot_prs opened for a red bot PR becomes a ci-lane item at the top of the queue, unless a
+    worker, a queue item or a PR already has it, or its last fix run finished under MAIN_RED_RETRY_H ago."""
+    if book is None:
+        book = {}
+        with contextlib.suppress(OSError, ValueError):
+            book = json.loads(BOT_PRS.read_text())
+    live = [r for r in state.get("running", []) if pid_alive(r.get("pid"))]
+    have = {q.get("issue") for q in state.get("queue", [])} | {r.get("issue") for r in live}
+    have |= {p.get("issue") for p in state.get("prs", []) if isinstance(p, dict) and p.get("issue")}
+    have |= {int(m.group(1)) for v in (snap or {}).values() if v.get("state") == "open"
+             if (m := re.match(r"churn/(\d+)-", v.get("branch", "")))}
+    added = []
+    for n, m in sorted(book.items()):
+        k = m.get("issue")
+        if not k or int(k) in have:
+            continue
+        last = last_main_red_run(int(k))
+        if last and (s := parse_iso(last.get("started"))) and now() - s < dt.timedelta(hours=MAIN_RED_RETRY_H):
+            continue
+        state.setdefault("queue", []).insert(0, {
+            "issue": int(k), "model": "sonnet", "needs_owner": False, "lane": "ci", "allow_workflows": True,
+            "auto": "bot-pr-red", "task": bot_pr_red_brief(n, m.get("ref", "?"), "see the issue", k)})
+        added.append(f"#{k} (bot PR #{n})")
+    return added
 
 
 def end_dead_wait_loops(state: dict, procs: dict | None = None, kill=os.kill) -> list[str]:
@@ -10859,9 +10958,14 @@ def cmd_tick(a) -> int:
                 reds = queue_main_red(st, red_issues, snap) if host_role("main_red") else []
                 with contextlib.suppress(Exception):  # an alert must never take the gate down
                     alert_stale_red_main(red_issues)
+                bots = []
+                with contextlib.suppress(Exception):
+                    bots = queue_bot_pr_red(st, snap) if host_role("bot_prs") else []
                 relabelled = fix_merge_labels(st, snap)
             if reds:
                 log("queued main-red fixes (ci lane): " + ", ".join(reds))
+            if bots:
+                log("queued red bot PR fixes (ci lane): " + ", ".join(bots))
             if relabelled:
                 log("re-applied shepherd:merge (reviewed `merge` at the current head): " + ", ".join(relabelled))
             if pruned:
