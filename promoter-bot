@@ -5280,10 +5280,17 @@ def reap_containers(max_age_h: float, docker=None) -> list[str]:
 # The gate removes those (gitgalaxy worktrees directly under WT) once the PR has been closed grace_h, a few per run.
 # #31 (nyx 2026-10-19/20: disk YELLOW held every launch 21 h): under disk pressure the gc runs hourly with a 1 h grace and
 # a higher limit, even on a RED box, and it also takes idle worktrees whose branch never had a PR.
-WT_GC_DEFAULT = {"enabled": True, "every_h": 6, "grace_h": 48, "limit": 25, "disk_every_h": 1, "disk_grace_h": 1,
+WT_GC_DEFAULT = {"enabled": True, "every_h": 6, "grace_h": 48, "limit": 100, "disk_every_h": 1, "disk_grace_h": 1,
                  "disk_limit": 100}
 DISK_REASONS = ("disk almost full", "disk filling", "inodes almost gone", "inodes low")
 NO_PR_BRANCH_RE = re.compile(r"^(?:churn|agy|claude)/\d+-")
+# Untracked files a finished worktree may hold that are nobody's work: SQLite's write-ahead / shared-memory side files,
+# left whenever a tool opens the self-scan DB (docs/self_scan/gitgalaxy_master.db-wal / -shm). 2026-12-07: they made
+# nearly every old tree "dirty", `git worktree remove` refused them, and since the oldest picks were retried every run
+# the gc removed nothing while ~2,400 finished trees piled up.
+WT_GC_JUNK_RE = re.compile(r"\.(?:db|sqlite3?)-(?:wal|shm|journal)$")
+WT_GC_DIRTY_RECHECK_H = 7 * 24  # a tree kept for real local changes is not looked at again for a week
+# limit 25 -> 100 (2026-12-07): the ~2,400-tree backlog clears in about six days of 6-hourly runs, paced, skipped on RED.
 
 
 def disk_pressure(b: dict) -> list[str]:
@@ -5347,12 +5354,31 @@ def wt_activity(path: str) -> dt.datetime:
     return dt.datetime.fromtimestamp(t, dt.timezone.utc)
 
 
+def scrub_worktree(path: str) -> bool:
+    """True when the tree has no local changes once SQLite side files (WT_GC_JUNK_RE) are deleted; False (nothing
+    deleted) when anything else is modified, staged or untracked, or git cannot tell."""
+    r = run(["git", "-C", path, "status", "--porcelain", "--untracked-files=all"], timeout=120)
+    if r.returncode:
+        return False
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if any(not (ln.startswith("?? ") and WT_GC_JUNK_RE.search(ln[3:])) for ln in lines):
+        return False
+    for ln in lines:
+        with contextlib.suppress(OSError):
+            (Path(path) / ln[3:].strip('"')).unlink()
+    return True
+
+
 def gc_worktrees(state: dict, dry_run: bool = False, limit: int | None = None, grace_h: float | None = None,
-                 worktrees=None, closed=None, remove=None, pr_heads=None, activity=None) -> list[str]:
+                 worktrees=None, closed=None, remove=None, pr_heads=None, activity=None, scrub=None) -> list[str]:
     """Remove finished worktrees: directly under WT (not churn-tools, not `_`-prefixed), not in use, on a branch whose
     PRs all closed more than grace_h ago, or on a worker branch that never had a PR and was idle grace_h (#31: such a
     tree was never collected, however old). `git worktree remove` without --force refuses a tree with modified or
-    untracked files, so uncommitted work stays; the branch itself is kept."""
+    untracked files, so uncommitted work stays; the branch itself is kept.
+
+    Before removing, `scrub` deletes SQLite side files (`scrub_worktree`). A tree with real local changes is kept, does
+    not use up `limit`, and is remembered in state["worktree_gc_dirty"] so the next runs skip it for
+    WT_GC_DIRTY_RECHECK_H instead of retrying it first every time (the oldest trees would otherwise block the rest)."""
     cfg = wt_gc_cfg(state)
     limit = cfg["limit"] if limit is None else limit
     grace_h = cfg["grace_h"] if grace_h is None else grace_h
@@ -5361,10 +5387,14 @@ def gc_worktrees(state: dict, dry_run: bool = False, limit: int | None = None, g
     if closed is None:
         closed, pr_heads = pr_branch_states()
     activity = activity or wt_activity
+    if scrub is None:  # the real scrub goes with the real remove; a test's fake remove decides alone
+        scrub = scrub_worktree if remove is None else (lambda _path: True)
     remove = remove or (lambda path: run(["git", "-C", str(V6), "worktree", "remove", path], timeout=300))
+    recheck = now() - dt.timedelta(hours=WT_GC_DIRTY_RECHECK_H)
+    dirty_seen = {p: t for p, t in (state.get("worktree_gc_dirty") or {}).items() if (parse_iso(t) or recheck) > recheck}
     used = worktrees_in_use(state)
     ours = [(path, b) for path, b in worktrees if Path(path).parent == WT and Path(path) != TOOLS
-            and not Path(path).name.startswith("_") and str(Path(path)) not in used]
+            and not Path(path).name.startswith("_") and str(Path(path)) not in used and str(Path(path)) not in dirty_seen]
     picks = [(closed[b], path, b) for path, b in ours if b in closed and closed[b] < cut]
     if pr_heads is not None:  # None: the caller passed no PR list, so no-PR trees can't be told apart
         for path, b in ours:
@@ -5378,11 +5408,22 @@ def gc_worktrees(state: dict, dry_run: bool = False, limit: int | None = None, g
         return [f"would remove {Path(p).name} ({b}, " + (f"PR closed {iso(t)})" if b in closed else f"no PR, idle since {iso(t)})")
                 for t, p, b in picks[:limit]] + more
     gone, kept = [], []
-    for _, path, _b in picks[:limit]:
-        r = remove(path)
-        (gone if getattr(r, "returncode", 1) == 0 else kept).append(Path(path).name)
+    for _, path, _b in picks:
+        if len(gone) >= limit:
+            break
+        r = remove(path) if scrub(path) else None
+        if getattr(r, "returncode", 1) == 0:
+            gone.append(Path(path).name)
+        else:
+            kept.append(Path(path).name)
+            dirty_seen[str(Path(path))] = iso(now())
     if gone or kept:
         run(["git", "-C", str(V6), "worktree", "prune"])
+    live = {str(Path(p)) for p, _b in worktrees}
+    with edit_state() as st:
+        st["worktree_gc_dirty"] = {p: t for p, t in dirty_seen.items() if p in live}
+    left = len(picks) - len(gone) - len(kept)
+    more = [f"{left} more finished worktree(s) left for the next run"] if len(gone) >= limit and left > 0 else []
     notes = [f"removed {len(gone)} finished worktree(s) (PR closed or no PR, idle > {grace_h:g} h): "
              + ", ".join(gone[:8]) + (" ..." if len(gone) > 8 else "")] if gone else []
     if kept:
