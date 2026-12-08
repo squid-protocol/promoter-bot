@@ -3697,7 +3697,7 @@ def test_bot_pr_red_check_is_rerun_once_then_pages(bot):
     assert churn.tend_bot_prs(g.gh, g.sh) == [] and pages == []  # the rerun has not finished
     g.runs[0]["run_attempt"] = 2
     [line] = churn.tend_bot_prs(g.gh, g.sh)
-    assert "paged" in line and pages == ["bot-pr-5317-aaa111"] and len(g.calls) == 1
+    assert "paged" in line and pages == ["bot-pr-5317"] and len(g.calls) == 1
     assert churn.tend_bot_prs(g.gh, g.sh) == []  # paged once per head
 
 
@@ -3725,6 +3725,86 @@ def test_bot_pr_with_shepherd_merge_defers_reruns_to_shepherd_but_still_rebuilds
     g.state = "dirty"
     [line] = churn.tend_bot_prs(g.gh, g.sh)
     assert "conflicts with main" in line and g.calls == [["gh", "workflow", "run"]]
+
+
+def _red_rerun(g):
+    g.runs = [{"id": 7, "name": "ground-truth", "conclusion": "failure", "run_attempt": 2}]
+    churn_mem = {"5317": {"head": g.head, "seen_at": g.created, "rerun": "2026-12-01T00:00:00Z"}}
+    return churn_mem
+
+
+def test_red_bot_pr_opens_one_fix_issue_kept_across_rebuilt_heads(bot):
+    """2026-12-06: #8564 sat red 19 days; its blocker #9122 was never given to a worker. One issue per bot PR."""
+    churn, pages = bot
+    g, opened = _BotGH(), []
+    churn.BOT_PRS.write_text(json.dumps(_red_rerun(g)))
+    open_issue = lambda n, ref, names: opened.append((n, ref, names)) or 9122
+    [line] = churn.tend_bot_prs(g.gh, g.sh, open_issue=open_issue)
+    assert "fix issue #9122" in line and opened == [(5317, "auto/evidence-refresh-full", "ground-truth")]
+    assert pages == ["bot-pr-5317"]
+    g.head = "bbb222"  # the PR is rebuilt: the first pass on the new head reruns its failed jobs
+    churn.tend_bot_prs(g.gh, g.sh, open_issue=open_issue)
+    assert json.loads(churn.BOT_PRS.read_text())["5317"]["issue"] == 9122  # carried to the new head
+    book = json.loads(churn.BOT_PRS.read_text())
+    book["5317"]["rerun"] = "x"
+    churn.BOT_PRS.write_text(json.dumps(book))
+    churn.tend_bot_prs(g.gh, g.sh, open_issue=open_issue)
+    assert len(opened) == 1  # still the one issue
+
+
+def test_a_gone_bot_pr_closes_its_fix_issue(bot):
+    churn, _ = bot
+    g = _BotGH()
+    churn.BOT_PRS.write_text(json.dumps({"8564": {"head": "old", "issue": 9122, "ref": "auto/evidence-refresh-full"}}))
+    lines = churn.tend_bot_prs(g.gh, g.sh)
+    assert "bot PR #8564 is gone: closed its fix issue #9122" in lines
+    assert ["gh", "issue", "close"] in g.calls and "8564" not in json.loads(churn.BOT_PRS.read_text())
+
+
+def test_queue_bot_pr_red_queues_each_fix_issue_once(bot):
+    churn, _ = bot
+    book = {"5317": {"issue": 9122, "ref": "auto/evidence-refresh-full"}, "77": {"head": "x"}}
+    st = {"queue": [], "running": [], "prs": []}
+    assert churn.queue_bot_pr_red(st, {}, book) == ["#9122 (bot PR #5317)"]
+    [item] = st["queue"]
+    assert item["lane"] == "ci" and item["auto"] == "bot-pr-red" and "Fixes #9122" in item["task"]
+    assert "Never push to the bot branch" in item["task"]
+    assert churn.queue_bot_pr_red(st, {}, book) == []  # already queued
+    st = {"queue": [], "running": [], "prs": [{"issue": 9122}]}
+    assert churn.queue_bot_pr_red(st, {}, book) == []  # a worker PR has it
+
+
+def test_stuck_evidence_refresh_pages_daily_with_the_release_gate_verdict(bot, monkeypatch):
+    churn, _ = bot
+    sent = []
+    monkeypatch.setattr(churn, "notify", lambda key, title, msg, **k: sent.append((key, msg, k.get("cooldown_h"))))
+    g = _BotGH(age_h=30)
+    churn.BOT_PRS.write_text(json.dumps({"5317": {"head": g.head, "seen_at": g.created, "dispatched": "x", "issue": 9122}}))
+    churn.tend_bot_prs(g.gh, g.sh, gate_probe=lambda: "Releases are BLOCKED: FAIL: 8.0 days")
+    [(key, msg, cool)] = sent
+    assert key == "bot-pr-stuck-5317" and cool == 24.0
+    assert "open 30 h" in msg and "#9122" in msg and "Releases are BLOCKED" in msg
+
+
+def test_stuck_alert_asks_the_release_gate_only_for_the_evidence_refresh(bot, monkeypatch):
+    churn, _ = bot
+    monkeypatch.setattr(churn, "notify", lambda *a, **k: True)
+    asked = []
+    assert churn.alert_stuck_bot_pr(1, "auto/other", "other.yml", 30, None, lambda: asked.append(1) or "x")
+    assert asked == []
+    churn.alert_stuck_bot_pr(1, "auto/evidence-refresh-full", "evidence-refresh.yml", 30, None,
+                             lambda: asked.append(1) or "x")
+    assert asked == [1]
+
+
+def test_release_gate_status_reads_the_gate_script(churn, tmp_path):
+    assert churn.release_gate_status(tmp_path) is None  # no gate in the checkout: say nothing
+    script = tmp_path / churn.RELEASE_GATE
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys\nprint('evidence as of commit abc')\nprint('FAIL: 9.0 days, limit 7')\nsys.exit(1)\n")
+    assert churn.release_gate_status(tmp_path) == "Releases are BLOCKED: FAIL: 9.0 days, limit 7"
+    script.write_text("print('evidence as of commit abc')\n")
+    assert churn.release_gate_status(tmp_path) == "Releases can still publish: evidence as of commit abc"
 
 
 # ---------------------------------------------------------------- credit lane (owner 2026-10-17)
