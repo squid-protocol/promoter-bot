@@ -3094,6 +3094,57 @@ def test_gc_removes_only_finished_unused_worktrees_and_keeps_dirty_ones(churn, t
     assert "kept 1" in notes[1] and "dirty" in notes[1]
 
 
+def test_scrub_deletes_only_sqlite_side_files_and_refuses_real_changes(churn, tmp_path):  # 2026-12-07
+    import subprocess
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.txt").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"], check=True)
+    (repo / "docs").mkdir()
+    for junk in ("docs/m.db-wal", "docs/m.db-shm"):
+        (repo / junk).write_text("j")
+    assert churn.scrub_worktree(str(repo)) is True
+    assert not (repo / "docs" / "m.db-wal").exists() and not (repo / "docs" / "m.db-shm").exists()
+    (repo / "docs" / "m.db-wal").write_text("j")
+    (repo / "notes.md").write_text("mine")  # real work beside the junk: nothing is deleted
+    assert churn.scrub_worktree(str(repo)) is False and (repo / "docs" / "m.db-wal").exists()
+    (repo / "notes.md").unlink()
+    (repo / "a.txt").write_text("edited")
+    assert churn.scrub_worktree(str(repo)) is False
+    assert churn.scrub_worktree(str(tmp_path / "missing")) is False
+
+
+def test_gc_dirty_trees_do_not_use_up_the_limit_and_are_skipped_next_run(churn, tmp_path, monkeypatch):  # 2026-12-07
+    monkeypatch.setattr(churn, "WT", tmp_path)
+    old = churn.now() - churn.dt.timedelta(hours=72)
+    names = ["d1", "d2", "c1", "c2", "c3"]  # oldest first: the two dirty trees used to block a limit of 2 forever
+    trees = [(str(tmp_path / n), f"churn/{i}-a") for i, n in enumerate(names)]
+    closed = {f"churn/{i}-a": old + churn.dt.timedelta(minutes=i) for i in range(len(names))}
+    removed, scrubbed = [], []
+
+    class R:
+        returncode = 0
+
+    def scrub(path):
+        scrubbed.append(Path(path).name)
+        return not Path(path).name.startswith("d")
+
+    monkeypatch.setattr(churn, "run", lambda *a, **k: R())  # the prune
+    st = {"queue": []}
+    notes = churn.gc_worktrees(st, limit=2, worktrees=trees, closed=closed,
+                               remove=lambda p: removed.append(Path(p).name) or R(), scrub=scrub)
+    assert removed == ["c1", "c2"] and scrubbed == ["d1", "d2", "c1", "c2"]
+    assert "kept 2" in notes[1] and notes[-1].startswith("1 more")
+    dirty = churn.load_state()["worktree_gc_dirty"]
+    assert sorted(Path(p).name for p in dirty) == ["d1", "d2"]
+    removed.clear(), scrubbed.clear()
+    churn.gc_worktrees({"queue": [], "worktree_gc_dirty": dirty}, limit=2, worktrees=trees[:2] + trees[4:],
+                       closed=closed, remove=lambda p: removed.append(Path(p).name) or R(), scrub=scrub)
+    assert scrubbed == ["c3"] and removed == ["c3"]  # d1 / d2 not looked at again within the week
+
+
 def test_gc_dry_run_lists_and_the_limit_leaves_the_rest(churn, tmp_path, monkeypatch):
     monkeypatch.setattr(churn, "WT", tmp_path)
     old = churn.now() - churn.dt.timedelta(hours=72)
