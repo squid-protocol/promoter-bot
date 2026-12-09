@@ -157,6 +157,25 @@ equivalence inputs cost no tokens. `promoter-bot solver` shows it (`pick` names 
 - **Host config (optional).** `"solver": {"env": {"CICS_CRUCIBLE_PATH": "..."}}` in the config file adds environment
   for the run; JAVA_HOME (JDK 17) and the corpora path come from the worker environment.
 
+## The mechanical rebless
+
+A token-free fix for the commonest conflict (owner 2026-12-09; on by default, `"auto_rebless": false` in the config file
+turns it off). When an open PR conflicts with main ONLY in golden masters (`tests/golden_master_audit/`,
+`tests/golden_master_zero_dep_audit/`), the gate books it as due instead of queueing a worker, and a detached
+`promoter-bot _rebless RUN` does what the worker's regenerate brief said: merge origin/main into the PR branch in a
+scratch worktree, take main's golden masters, re-bless both legs with `crucible_check.py --update --yes` under
+`golden-lock.sh`, run `pr_gates --fast`, and push an ordinary merge commit (never forced).
+
+- **One try per head.** A failed bless, red gates, a refused push, any other conflicting file, a run that dies, or a PR
+  waiting past `auto_rebless_wait_h` (6) goes to today's worker, whose brief says what the gate's try hit. A PR pushed
+  4 times in 24 h is looping and goes to a worker too. A PR in an open rebless batch is the batch's.
+- **One golden-moving PR at a time.** One run at a time (box GREEN with a free heavy slot, workers not paused, churn not
+  stopped), and after a push the next waits until that PR has merged, closed, moved or conflicts again (at most
+  `auto_rebless_wait_h`): a re-bless made while another golden PR is about to land is wasted when it lands.
+- **Counting.** Runs live in `churn-runs/rebless-*` with no `pr` key, so they are never model fix runs; the scorecard's
+  `quality.mechanical` counts `rebless` (pushed) and `rebless_fallback` (left to a worker). `promoter-bot status` shows
+  the lane on one line.
+
 ## License
 
 MIT License. Copyright (c) 2026 Joe Esquibel / Squid Protocol. See [LICENSE](LICENSE).
