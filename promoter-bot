@@ -8637,7 +8637,8 @@ def rebless_owed(state: dict, snap: dict, files=None, conflicts=None) -> list[di
         if not (dirty or rec.get("failing")):
             continue
         only_snap = dirty and bool(conf) and all(SNAPSHOT_RE.match(f) for f in conf)
-        batchable = only_snap or (not dirty and bool(rec.get("failing")))
+        mech = str(((state.get("auto_rebless") or {}).get("running") or {}).get("pr")) == n  # the gate is re-blessing it now
+        batchable = not mech and (only_snap or (not dirty and bool(rec.get("failing"))))
         why = ("conflicts only in snapshots" if only_snap else "conflicts beyond snapshots" if dirty and conf
                else "conflicts, list unknown" if dirty else "red: " + ", ".join(rec["failing"]))
         rec.update(batchable=batchable, why=why)
@@ -9223,6 +9224,287 @@ def regen_task(n: str, branch: str | None, files: list[str], steps: list[str]) -
               "say so in the report.")
 
 
+# 2026-12-09 (owner): ~82-85% of conflict fix runs since Nov 24 collided ONLY on golden-master snapshots (13 of 16
+# confirmed Dec 3-9), mostly 12_scan_output_snapshots/{gpu_json,llm_brief,graph_sqlite}.json and 11_scan_db_snapshot.
+# Each sent a Sonnet worker to take main's copy and re-bless (~9 min under the golden lock); meanwhile another
+# golden-moving PR landed and the PR conflicted again (#9360, #9371, #10246: 6 runs each). The regen_recipe brief made
+# the work mechanical but still paid a model for it. Now the gate does it itself, with no model: when every conflicting
+# file is a golden master, a detached `churn _rebless RUN` merges origin/main into the PR branch in a scratch worktree,
+# takes main's golden masters, re-blesses both legs through golden-lock.sh, runs pr_gates --fast and pushes an ordinary
+# merge commit. One try per head; any failure, any other conflicting file, or a wait past AUTO_REBLESS_WAIT_H leaves the
+# PR to today's worker (regen_recipe brief, told what the gate's try hit). The run is booked under state.auto_rebless and
+# in its run dir WITHOUT a `pr` key, so it never counts as a model fix run; quality() counts it as `mechanical.rebless`.
+# Serialized (owner's recommendation 2 of 2026-12-09): one re-bless at a time, and the next waits until the PR re-blessed
+# last has merged, closed, moved or conflicts again (at most AUTO_REBLESS_WAIT_H): a re-bless made while another
+# golden-moving PR is about to land is wasted the moment it lands. Three or more batchable PRs still go to the batch.
+AUTO_REBLESS = bool(_CFG.get("auto_rebless", True))  # false: every golden conflict goes to a worker, as before
+AUTO_REBLESS_RE = re.compile(r"^tests/golden_master(_zero_dep)?_audit/")  # the first REGEN_RECIPES kind; DOOM goldens need ports
+AUTO_REBLESS_DIRS = ("tests/golden_master_audit", "tests/golden_master_zero_dep_audit")
+AUTO_REBLESS_TIMEOUT_MIN = 90  # the bless (both legs, venvs built on a fresh worktree) plus pr_gates --fast
+AUTO_REBLESS_WAIT_H = 6  # longest a due PR or the landing hold waits on the lane before a worker takes over
+AUTO_REBLESS_PER_PR_DAY = 4  # pushes per PR in 24 h; past it the PR is looping and goes to a worker (fix loop, rescue)
+AUTO_REBLESS_TAG = "rebless"
+
+
+def auto_rebless_book(state: dict) -> dict:
+    return state.setdefault("auto_rebless", {})
+
+
+def auto_rebless_holds_pr(state: dict, n: str, v: dict) -> bool:
+    """The lane has PR n at this head (due or running): no worker fix item for it meanwhile."""
+    book = state.get("auto_rebless") or {}
+    d = (book.get("due") or {}).get(str(n))
+    r = book.get("running") or {}
+    return bool((d and d.get("head") == v.get("head")) or (r and str(r.get("pr")) == str(n)))
+
+
+def auto_rebless_wanted(state: dict, n: str, v: dict, files: list[str] | None) -> bool:
+    """Every conflicting file of PR n is a golden master, the lane has not tried this head, the PR is not in a rebless
+    batch and has not looped past AUTO_REBLESS_PER_PR_DAY pushes."""
+    if not AUTO_REBLESS or not files or not v.get("branch") or not all(AUTO_REBLESS_RE.match(f) for f in files):
+        return False
+    book = state.get("auto_rebless") or {}
+    if ((book.get("tried") or {}).get(str(n)) or {}).get("head") == v.get("head"):
+        return False
+    if int(n) in ((state.get("rebless") or {}).get("batch") or {}).get("prs", []):
+        return False
+    cut = now() - dt.timedelta(hours=24)
+    pushed = [h for h in book.get("history") or [] if h.get("pr") == int(n) and h.get("outcome") == "pushed"
+              and (t := parse_iso(h.get("t"))) and t > cut]
+    return len(pushed) < AUTO_REBLESS_PER_PR_DAY
+
+
+def auto_rebless_mark(state: dict, n: str, v: dict, issue: int, files: list[str]) -> None:
+    due = auto_rebless_book(state).setdefault("due", {})
+    old = due.get(str(n)) or {}
+    due[str(n)] = {"head": v.get("head"), "branch": v.get("branch"), "issue": issue, "files": files[:40],
+                   "t": old.get("t") if old.get("head") == v.get("head") and old.get("t") else iso(now())}
+
+
+def auto_rebless_tried_note(state: dict, n: str, v: dict) -> str:
+    """For the worker's brief: what the gate's own try at this head hit, if it tried."""
+    t = ((state.get("auto_rebless") or {}).get("tried") or {}).get(str(n)) or {}
+    if t.get("head") != v.get("head") or not t.get("outcome"):
+        return ""
+    return (f" The gate's mechanical re-bless (run {t.get('run_id')}) already tried this head: {t['outcome']}"
+            + (f" ({t['detail']})" if t.get("detail") else "") + ". Its logs are in that run directory.")
+
+
+def auto_rebless_live(book: dict) -> dict | None:
+    r = book.get("running")
+    if not r:
+        return None
+    if r.get("pid"):
+        return r if pid_alive(r.get("pid")) else None
+    t = parse_iso(r.get("t"))
+    return r if t and now() - t < dt.timedelta(minutes=AUTO_REBLESS_TIMEOUT_MIN + 15) else None
+
+
+def auto_rebless_record(st: dict, n: int, head: str, rid: str, outcome: str, detail: str = "", **extra) -> None:
+    book = auto_rebless_book(st)
+    entry = {"t": iso(now()), "pr": int(n), "head": head, "run_id": rid, "outcome": outcome,
+             **({"detail": detail[:300]} if detail else {}), **{k: v for k, v in extra.items() if v is not None}}
+    book["history"] = (book.get("history") or [])[-49:] + [entry]
+    if outcome == "stopped":
+        (book.get("tried") or {}).pop(str(n), None)  # churn was stopped before it ran: try this head again later
+    else:
+        book.setdefault("tried", {})[str(n)] = {"head": head, "run_id": rid, "outcome": outcome,
+                                                **({"detail": detail[:300]} if detail else {})}
+    if outcome == "pushed" and extra.get("new_head"):
+        book["landing"] = {"pr": int(n), "head": extra["new_head"], "t": iso(now())}
+    if (book.get("running") or {}).get("run_id") == rid:
+        book["running"] = None
+
+
+def auto_rebless_prune(st: dict, snap: dict) -> list[str]:
+    """Tidy the book before the lane looks at it. Pure apart from pid checks: no git, GitHub or model."""
+    book, out = auto_rebless_book(st), []
+    if (r := book.get("running")) and not auto_rebless_live(book):
+        auto_rebless_record(st, r.get("pr", 0), r.get("head", ""), r.get("run_id", "?"), "crashed",
+                            "the runner ended without a record")
+        out.append(f"mechanical rebless {r.get('run_id')} (#{r.get('pr')}) ended without a record: booked as crashed")
+    batch = set(((st.get("rebless") or {}).get("batch") or {}).get("prs", []))
+    cut = now() - dt.timedelta(hours=AUTO_REBLESS_WAIT_H)
+    for n, d in list((book.get("due") or {}).items()):
+        v = snap.get(n) or {}
+        if v.get("state") != "open" or v.get("head") != d.get("head") or int(n) in batch:
+            book["due"].pop(n)
+        elif (t := parse_iso(d.get("t"))) and t < cut:
+            book["due"].pop(n)
+            book.setdefault("tried", {})[n] = {"head": d.get("head"), "outcome": "waited too long",
+                                               "detail": f"due over {AUTO_REBLESS_WAIT_H} h (box busy or the landing hold)"}
+            out.append(f"mechanical rebless: #{n} waited over {AUTO_REBLESS_WAIT_H} h; a worker takes it")
+    if land := book.get("landing"):
+        v = snap.get(str(land.get("pr"))) or {}
+        t = parse_iso(land.get("t"))
+        if (v.get("state") != "open" or not str(v.get("head", "")).startswith(str(land.get("head", ""))[:12])
+                or v.get("mergeable_state") == "dirty" or not t or t < cut):
+            book.pop("landing")
+    return out
+
+
+def auto_rebless_hold(state: dict, b: dict) -> str | None:
+    """Why the lane starts nothing now, cheapest check first; None = go."""
+    book = state.get("auto_rebless") or {}
+    if not AUTO_REBLESS:
+        return "off (config auto_rebless false)"
+    if state.get("workers_paused"):
+        return f"workers paused: {state['workers_paused']}"
+    if r := auto_rebless_live(book):
+        return f"running {r.get('run_id')} (#{r.get('pr')})"
+    if land := book.get("landing"):
+        return f"#{land.get('pr')} was re-blessed at {land.get('t')} and has not landed: one golden-moving PR at a time"
+    if b.get("verdict") != "GREEN" or int(b.get("free_slots", 0)) < 1:
+        return f"no free heavy slot (box {b.get('verdict')}, {b.get('free_slots', 0)} free)"
+    return None
+
+
+def auto_rebless_lane(b: dict, snap: dict, dry_run: bool = False, spawn=None) -> list[str]:
+    """At most one mechanical re-bless: the oldest due PR, run as `churn _rebless RUN` detached. Token-free."""
+    if not AUTO_REBLESS:
+        return []
+    if not dry_run:
+        with edit_state() as st:
+            for note in auto_rebless_prune(st, snap):
+                log(note)
+    state = load_state()
+    book = state.get("auto_rebless") or {}
+    due = book.get("due") or {}
+    if not due:
+        return []
+    if hold := auto_rebless_hold(state, b):
+        if book.get("hold") != hold and not dry_run:
+            with edit_state() as st:
+                auto_rebless_book(st)["hold"] = hold
+            log(f"mechanical rebless held: {hold}", quiet=True)
+        return []
+    n, d = min(due.items(), key=lambda kv: (kv[1].get("t") or "", int(kv[0])))
+    desc = f"mechanical rebless of #{n} ({len(d.get('files') or [])} golden files conflict)"
+    if dry_run:
+        return [desc]
+    rid = f"{AUTO_REBLESS_TAG}-{n}-{now().strftime('%Y%m%dT%H%M%SZ')}"
+    rd = RUNS / rid
+    rd.mkdir(parents=True, exist_ok=True)
+    meta = {"run_id": rid, "lane": "auto-rebless", "rebless_pr": int(n), "issue": d.get("issue"), "pr_branch": d.get("branch"),
+            "head": d.get("head"), "files": d.get("files") or [], "t": iso(now()), "worktree": str(WT / f"_{rid}")}
+    (rd / "meta.json").write_text(json.dumps(meta, indent=1))
+    with edit_state() as st:  # booked before the spawn: a crash or a double tick never runs this head twice
+        bk = auto_rebless_book(st)
+        bk.get("due", {}).pop(n, None)
+        bk.setdefault("tried", {})[n] = {"head": d.get("head"), "run_id": rid}
+        bk["running"] = {"run_id": rid, "pr": int(n), "head": d.get("head"), "t": iso(now())}
+        bk.pop("hold", None)
+    pid = (spawn or spawn_detached)(f"churn-{rid}", [sys.executable, SELF, "_rebless", rid], TICK_CWD, rd / "launcher.log",
+                                    [f"RuntimeMaxSec={AUTO_REBLESS_TIMEOUT_MIN * 60 + 900}"])
+    with edit_state() as st:
+        if (r := auto_rebless_book(st).get("running")) and r.get("run_id") == rid:
+            r["pid"] = pid
+    log(f"{desc}: started {rid}")
+    return [desc]
+
+
+def auto_rebless_attempt(meta: dict, rd: Path) -> tuple[str, dict]:
+    """The run itself (no model). Returns (outcome, info); outcome "pushed" only when the merge commit is on the PR
+    branch. Anything unexpected returns without pushing: the PR is untouched and a worker takes it."""
+    n, head, branch, wt = meta["rebless_pr"], str(meta.get("head") or ""), meta.get("pr_branch"), Path(meta["worktree"])
+    if is_stopped():
+        return "stopped", {"detail": "churn.stop present"}
+    if not branch:
+        return "error", {"detail": "no PR branch"}
+    if run(["git", "-C", str(V6), "fetch", "-q", "origin", "main", f"pull/{n}/head:refs/churn/regraft/{n}"],
+           timeout=300).returncode:
+        return "error", {"detail": "git fetch failed"}
+    at = run(["git", "-C", str(V6), "rev-parse", f"refs/churn/regraft/{n}"]).stdout.strip()
+    if head and not at.startswith(head[:12]) and not head.startswith(at[:12]):
+        return "moved", {"detail": f"the PR head moved to {at[:12]} before the run"}
+    r = run(["git", "-C", str(V6), "worktree", "add", "-q", "--detach", str(wt), f"refs/churn/regraft/{n}"], timeout=600)
+    if r.returncode:
+        return "error", {"detail": f"worktree add: {r.stderr.strip()[:200]}"}
+
+    def git(*args: str, timeout: int = 600):
+        return run(["git", "-C", str(wt), *args], timeout=timeout)
+
+    git("merge", "--no-commit", "--no-ff", "origin/main")
+    unmerged = [x for x in git("diff", "--name-only", "--diff-filter=U").stdout.splitlines() if x.strip()]
+    if not unmerged:
+        return "no conflict", {"detail": "main merges cleanly now: update-branch's job"}
+    if other := [f for f in unmerged if not AUTO_REBLESS_RE.match(f)]:
+        return "not golden-only", {"detail": f"also conflicts in {', '.join(other[:5])}"}
+    if git("checkout", "origin/main", "--", *AUTO_REBLESS_DIRS).returncode:
+        return "error", {"detail": "git checkout of main's golden masters failed"}
+    env = {**os.environ, "PATH": f"{Path(SELFSCAN_PY).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    budget = AUTO_REBLESS_TIMEOUT_MIN * 60
+    started = time.time()
+    rc = _run_group([str(wt / "tests/tools/box/golden-lock.sh"), SELFSCAN_PY, "tests/tools/crucible_check.py", "--update",
+                     "--yes"], wt, env, rd / "bless.log", budget)
+    if rc:
+        return "bless failed", {"detail": f"crucible_check --update rc {rc}: {solver_tail(rd / 'bless.log', 3)}"[:300]}
+    if git("add", "-A", "--", *AUTO_REBLESS_DIRS).returncode:
+        return "error", {"detail": "git add of the blessed golden masters failed"}
+    if left := [x for x in git("diff", "--name-only", "--diff-filter=U").stdout.splitlines() if x.strip()]:
+        return "error", {"detail": f"still unmerged after the bless: {', '.join(left[:5])}"}
+    stray = [ln[3:] for ln in git("status", "--porcelain").stdout.splitlines()
+             if ln[3:].strip() and (ln[1] != " " or ln.startswith("??"))]  # unstaged or untracked: the bless wrote outside
+    if stray:
+        return "bless wrote elsewhere", {"detail": f"changed outside the golden masters: {', '.join(stray[:5])}"}
+    msg = (f"Merge main: golden masters re-blessed ({len(unmerged)} conflicting: {', '.join(unmerged[:3])}"
+           f"{', ...' if len(unmerged) > 3 else ''})\n\nBy promoter-bot's mechanical rebless, no worker: took main's golden "
+           "masters and re-blessed both legs with `tests/tools/crucible_check.py --update --yes` under golden-lock.sh.")
+    if git("commit", "-q", "-m", msg, timeout=900).returncode:
+        return "error", {"detail": "git commit failed (a commit hook?)"}
+    left_s = max(60, int(budget - (time.time() - started)))
+    g = _run_group([str(wt / "tests/tools/box/heavy-run.sh"), sys.executable, "tests/tools/pr_gates.py", "--fast"], wt, env,
+                   rd / "gates.log", left_s)
+    if g:
+        return "gates red", {"detail": f"pr_gates --fast rc {g}: {solver_tail(rd / 'gates.log', 3)}"[:300]}
+    if is_stopped():
+        return "stopped", {"detail": "churn.stop appeared during the run; nothing pushed"}
+    p = git("push", "-q", "origin", f"HEAD:refs/heads/{branch}")  # never forced: a moved branch refuses it
+    if p.returncode:
+        return "push refused", {"detail": (p.stderr or p.stdout).strip()[:200]}
+    return "pushed", {"new_head": git("rev-parse", "HEAD").stdout.strip(), "files": len(unmerged)}
+
+
+def cmd_rebless_run(a) -> int:
+    """`churn _rebless RUN_ID` (detached): one mechanical re-bless, then the record, the worktree removed, the log line."""
+    rd = RUNS / a.run_id
+    meta = json.loads((rd / "meta.json").read_text())
+    try:
+        outcome, info = auto_rebless_attempt(meta, rd)
+    except Exception as e:  # noqa: BLE001 -- the attempt must still be booked
+        outcome, info = "error", {"detail": f"{type(e).__name__}: {e}"[:300]}
+    with contextlib.suppress(Exception):
+        run(["git", "-C", str(V6), "worktree", "remove", "--force", meta["worktree"]], timeout=300)
+    shutil.rmtree(meta["worktree"], ignore_errors=True)
+    (rd / "result.json").write_text(json.dumps({"outcome": outcome, "finished": iso(now()), **info}, indent=1))
+    with edit_state() as st:
+        auto_rebless_record(st, meta["rebless_pr"], str(meta.get("head") or ""), a.run_id, outcome, info.get("detail", ""),
+                            new_head=info.get("new_head"))
+    n = meta["rebless_pr"]
+    log(f"mechanical rebless {a.run_id}: #{n} {outcome}" + (f" ({info['detail']})" if info.get("detail") else "")
+        + ("" if outcome in ("pushed", "stopped", "moved") else "; a worker takes it"))
+    with contextlib.suppress(Exception):
+        nudge_tick()  # pushed: its CI starts; failed: the next pass queues the worker
+    return 0
+
+
+def auto_rebless_status_line(state: dict) -> str:
+    book = state.get("auto_rebless") or {}
+    if not AUTO_REBLESS:
+        return "mechanical rebless: off"
+    cut = now() - dt.timedelta(hours=24)
+    day = [h for h in book.get("history") or [] if (t := parse_iso(h.get("t"))) and t > cut]
+    pushed = sum(h.get("outcome") == "pushed" for h in day)
+    parts = [f"mechanical rebless: {pushed} pushed, {len(day) - pushed} left to workers in 24 h"]
+    if r := book.get("running"):
+        parts.append(f"running #{r.get('pr')}")
+    if due := book.get("due"):
+        parts.append("due " + " ".join(f"#{n}" for n in sorted(due, key=int)))
+    if land := book.get("landing"):
+        parts.append(f"waiting for #{land.get('pr')} to land")
+    return "; ".join(parts)
+
+
 def regraft_task(prs: list[int], issue: int, behind: int, files: list[str] | None, why: list[str]) -> str:
     """The regraft brief: re-apply the PRs' net hand-written change on a fresh branch off current main."""
     names = ", ".join(f"#{p}" for p in prs)
@@ -9365,7 +9647,7 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
     issue_of = {pr_num(p): p.get("issue") for p in state.get("prs", []) if isinstance(p, dict)}
     for n, v in snap.items():
         if (v.get("state") != "open" or int(n) in queued or pr_in_hand(n, v, live) or flaked(state, n, v)
-                or on_hold(state, n)):
+                or on_hold(state, n) or auto_rebless_holds_pr(state, n, v)):
             continue
         sent_back = verdict_at_head(state, n, v) == "send-back"
         why = [w for w, hit in (("conflicts with main", v.get("mergeable_state") == "dirty"),
@@ -9425,6 +9707,11 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
                     rounds := fix_loop_rounds(entry, int(n), issue, checks)) >= FIX_LOOP_STOP:
                 added.append(hold_fix_loop(entry, n, v, checks, rounds))
                 continue
+        cfiles = (conflicts or conflict_files)(int(n)) if why == ["conflicts with main"] else None
+        if auto_rebless_wanted(state, n, v, cfiles):  # golden masters only: the gate re-blesses it, no model (2026-12-09)
+            auto_rebless_mark(state, n, v, issue, cfiles or [])
+            added.append(f"rebless:#{n}")
+            continue
         loops = recent_fix_runs(int(n), issue)
         # Owner 2026-10-17: two Sonnet fix runs, then ONE Opus rescue that judges the PR (save / slice / restart /
         # owner). 2026-10-24: a PR that fails again after its rescue, or falls STALE_BEHIND behind main while
@@ -9487,10 +9774,9 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
         if "shepherd:needs-fix" in why and CI_RED.get(int(n)):
             review += f" Red at this head (ci_digest): {CI_RED[int(n)]}."
         regen = None
-        if why == ["conflicts with main"] and not rescue:  # a red or a send-back needs a worker's judgement: no recipe
-            cfiles = (conflicts or conflict_files)(int(n))
-            if steps := regen_recipe(cfiles):
-                regen = regen_task(n, v.get("branch"), cfiles or [], steps)
+        # a red or a send-back needs a worker's judgement: no recipe
+        if why == ["conflicts with main"] and not rescue and (steps := regen_recipe(cfiles)):
+            regen = regen_task(n, v.get("branch"), cfiles or [], steps) + auto_rebless_tried_note(state, n, v)
         task = (rescue_task(n, v.get("branch"), issue, loops, why) + review if rescue else regen or
                 f"Fix PR #{n} ({v.get('branch')}): {' + '.join(why)}. Work on the PR's own branch: merge origin/main "
                 f"(never rebase), resolve (regenerate generated docs, never hand-merge them), read any red check and fix "
@@ -10138,6 +10424,8 @@ def live_settings(state: dict) -> str:
         ("focus_wait_max_min", FOCUS_WAIT_MAX_MIN), ("flake_hours", FLAKE_HOURS),
         ("experiment.budget_usd", exp["budget_usd"]), ("experiment.per_30d", exp["per_30d"]),
         ("ci.backfill_idle_ticks", ci.get("backfill_idle_ticks")),
+        ("auto_rebless", "on" if AUTO_REBLESS else "off"), ("auto_rebless_wait_h", AUTO_REBLESS_WAIT_H),
+        ("rebless_batch_min", REBLESS_BATCH_MIN),
     ]
     return ("Live settings (the skill names these; the values are only here): "
             + ", ".join(f"{k} {v}" for k, v in rows) + ".\n")
@@ -11018,8 +11306,10 @@ def cmd_tick(a) -> int:
             shared = [x[7:] for x in fixes if x.startswith("shared:")]
             if jm := [x[11:] for x in fixes if x.startswith("jsonmerged:")]:
                 log("merged main by the gate (JSON files merged by key, no worker): " + ", ".join(jm))
+            if rb := [x[8:] for x in fixes if x.startswith("rebless:")]:
+                log("golden-master-only conflicts, due for the gate's mechanical rebless (no worker): " + ", ".join(rb))
             fixes = [x for x in fixes if not x.startswith(("noise:", "updated:", "expired:", "restart:", "closed:",
-                                                           "shared:", "jsonmerged:"))]
+                                                           "shared:", "jsonmerged:", "rebless:"))]
             if shared:
                 log("shared red is main's (no fix worker on these PRs; one ci-lane fix): " + "; ".join(shared))
             if expired:
@@ -11102,6 +11392,8 @@ def cmd_tick(a) -> int:
         did += credit_lane(b, snap, on_credit, a.dry_run)  # when=always, or credit about to expire, or the pause
         did += solver_lane(b, snap, a.dry_run)  # no model: runs on credit ticks too; off unless `churn solver on`
         did += census_lane(b, a.dry_run)  # no model: the census unit after a census-linked merge (#108)
+        with contextlib.suppress(Exception):  # no model: golden-master-only conflicts re-blessed by the gate (2026-12-09)
+            did += auto_rebless_lane(b, snap, a.dry_run)
         if not a.dry_run:
             with contextlib.suppress(Exception):
                 for note in gap_owner_check():
@@ -11580,7 +11872,25 @@ def quality(day: dt.date, merged_prs: list[dict], runs_dir: Path | None = None, 
             for d, meta in todays if not (d / "cause.json").exists() and (d / "report.md").exists()]  # fmt: skip
     labels = (classify or classify_causes)(todo) if todo else {}
     causes = collections.Counter(run_cause(d, meta, labels) or "unlabelled" for d, meta in todays)
-    return {"first_pass": fp, "quality": {"by_size": by_size, "causes": dict(causes), "fix_runs": len(todays)}}
+    return {"first_pass": fp, "quality": {"by_size": by_size, "causes": dict(causes), "fix_runs": len(todays),
+                                          "mechanical": mechanical_fixes(rd, lo, hi)}}
+
+
+def mechanical_fixes(rd: Path, lo: dt.datetime, hi: dt.datetime) -> dict:
+    """2026-12-09: the gate's own conflict fixes started in [lo, hi), apart from the model's fix runs: `rebless` pushed a
+    re-blessed merge, `rebless_fallback` tried and left the PR to a worker (that worker's run is a fix run as before)."""
+    out = {"rebless": 0, "rebless_fallback": 0}
+    for m in rd.glob(f"{AUTO_REBLESS_TAG}-*/meta.json"):
+        with contextlib.suppress(OSError, ValueError):
+            meta = json.loads(m.read_text())
+            if meta.get("lane") != "auto-rebless" or not (t := parse_iso(meta.get("t"))) or not lo <= t < hi:
+                continue
+            outcome = json.loads((m.parent / "result.json").read_text()).get("outcome")
+            if outcome == "pushed":
+                out["rebless"] += 1
+            elif outcome not in ("stopped", "moved", "no conflict"):
+                out["rebless_fallback"] += 1
+    return out
 
 
 def _quality_or_empty(day: dt.date, merged_prs: list[dict]) -> dict:
@@ -12087,6 +12397,7 @@ def cmd_status(a) -> int:
                                                        if isinstance(p, dict) and p.get("reviewed_head") else "")
                                       for p in state.get("prs", [])))
     print(rebless_status_line(state))
+    print(auto_rebless_status_line(state))
     for f in state.get("followups", []):
         print(f"followup: PR #{f['pr']} {f['kind']}" + (f" (issue #{f['issue']})" if f.get("issue") else "") + f" since {f.get('since')}")
     snap = json.loads(SNAP.read_text()) if SNAP.exists() else {}
@@ -12977,6 +13288,8 @@ def main() -> int:
     sv.add_argument("value", nargs="?")
     svr = sub.add_parser("_solver")
     svr.add_argument("run_id")
+    rbr = sub.add_parser("_rebless")
+    rbr.add_argument("run_id")
     rt = sub.add_parser("retro", help="weekly retro: status (default) / now / on / off / set KEY V / size FILE KB")
     rt.add_argument("action", nargs="?", default="status", choices=["status", "now", "on", "off", "set", "size"])
     rt.add_argument("key", nargs="?")
@@ -13104,6 +13417,8 @@ def main() -> int:
         return cmd_solver(a)
     if a.cmd == "_solver":
         return cmd_solver_run(a)
+    if a.cmd == "_rebless":
+        return cmd_rebless_run(a)
     if a.cmd == "poll":
         return cmd_poll(a)
     if a.cmd == "sync":

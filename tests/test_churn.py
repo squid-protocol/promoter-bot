@@ -7383,3 +7383,251 @@ def test_the_tick_status_lists_the_live_settings_the_skill_names(churn):
     text = churn.live_settings({"max_workers": 3, "max_opus": 1, "usage": {"pace": "off", "rate": {"workers_burst_extra": 0}}})
     assert "max_workers 3," in text and "rate.workers_burst_extra 0," in text and "pace off," in text
     assert f"stall_after_ticks {churn.STALL_AFTER}," in text and "tick_period_min 30," in text and f"file_cap {churn.FILE_CAP}," in text
+
+
+# ---------------------------------------------------------------- the gate re-blesses golden-master-only conflicts (2026-12-09)
+GM = ["tests/golden_master_audit/12_scan_output_snapshots/gpu_json.json",
+      "tests/golden_master_zero_dep_audit/11_scan_db_snapshot/files.json"]
+
+
+def rb_state(**kw):
+    return {"prs": [{"pr": 9360, "issue": 9300}], "queue": [], "running": [], **kw}
+
+
+def rb_pr(head="h1", ms="dirty", **kw):
+    return {"9360": {**pr(ms=ms, head=head, branch="churn/9300-x"), **kw}}
+
+
+def test_a_golden_master_only_conflict_is_left_to_the_gates_rebless_not_a_worker(churn):
+    st = rb_state()
+    assert churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: GM) == ["rebless:#9360"]
+    assert st["queue"] == []
+    due = st["auto_rebless"]["due"]["9360"]
+    assert due["head"] == "h1" and due["branch"] == "churn/9300-x" and due["issue"] == 9300 and due["files"] == GM
+    assert churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: GM) == [] and st["queue"] == []  # due: still no worker
+    st["auto_rebless"]["running"] = {"run_id": "r", "pr": 9360, "head": "h1", "pid": 4242}
+    st["auto_rebless"]["due"] = {}
+    assert churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: GM) == [] and st["queue"] == []  # running: none either
+
+
+def test_a_failed_mechanical_try_hands_the_same_head_to_a_worker_with_what_it_hit(churn):
+    st = rb_state()
+    churn.auto_rebless_record(st, 9360, "h1", "rebless-9360-x", "gates red", "pr_gates --fast rc 1: FAIL ruff")
+    assert churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: GM) == ["#9360 (regenerate only)"]
+    q = st["queue"][0]
+    assert q["regen_only"] and q["model"] == "sonnet" and "crucible_check.py --update --yes" in q["task"]
+    assert "rebless-9360-x) already tried this head: gates red (pr_gates --fast rc 1: FAIL ruff)" in q["task"]
+    st = rb_state(auto_rebless=st["auto_rebless"])  # a new head is tried again by the gate
+    assert churn.queue_pr_fixes(st, rb_pr(head="h2"), conflicts=lambda n: GM) == ["rebless:#9360"]
+
+
+@pytest.mark.parametrize("files", [
+    GM + ["gitgalaxy/core/detector.py"],  # a hand-written file too
+    ["tests/golden_doom_rosetta/dartdoom.json.gz"],  # DOOM goldens need their ports named: the recipe, a worker
+    None, [],  # unread or empty
+])
+def test_anything_but_golden_masters_alone_keeps_todays_worker(churn, files):
+    st = rb_state()
+    out = churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: files)
+    assert out and not out[0].startswith("rebless:") and st["queue"] and "due" not in st.get("auto_rebless", {})
+
+
+def test_a_red_pr_or_a_switched_off_lane_never_takes_the_mechanical_path(churn, monkeypatch):
+    st = rb_state()
+    out = churn.queue_pr_fixes(st, rb_pr(labels=["shepherd:needs-fix"]), triage=lambda n: ["real"], conflicts=lambda n: GM)
+    assert out == ["#9360"] and "due" not in st.get("auto_rebless", {})
+    monkeypatch.setattr(churn, "AUTO_REBLESS", False)
+    st = rb_state()
+    assert churn.queue_pr_fixes(st, rb_pr(), conflicts=lambda n: GM) == ["#9360 (regenerate only)"]
+
+
+def test_a_pr_in_a_rebless_batch_or_looping_past_the_daily_cap_goes_to_the_worker(churn):
+    st = rb_state(rebless={"batch": {"issue": 700, "prs": [9360], "at": iso_now(churn)}})
+    assert not churn.auto_rebless_wanted(st, "9360", rb_pr()["9360"], GM)
+    st = rb_state()
+    for i in range(churn.AUTO_REBLESS_PER_PR_DAY):
+        churn.auto_rebless_record(st, 9360, f"old{i}", f"r{i}", "pushed", new_head=f"new{i}")
+    assert not churn.auto_rebless_wanted(st, "9360", rb_pr()["9360"], GM)  # it keeps re-conflicting: a worker judges it
+    st["auto_rebless"]["history"][0]["t"] = "2026-01-01T00:00Z"
+    assert churn.auto_rebless_wanted(st, "9360", rb_pr()["9360"], GM)
+
+
+def test_the_record_books_one_try_per_head_and_a_push_holds_the_next_until_it_lands(churn):
+    st = rb_state()
+    st["auto_rebless"] = {"running": {"run_id": "r1", "pr": 9360, "head": "h1"}}
+    churn.auto_rebless_record(st, 9360, "h1", "r1", "pushed", new_head="m1")
+    bk = st["auto_rebless"]
+    assert bk["running"] is None and bk["tried"]["9360"]["head"] == "h1" and bk["landing"]["pr"] == 9360
+    assert bk["landing"]["head"] == "m1" and bk["history"][-1]["outcome"] == "pushed"
+    churn.auto_rebless_record(st, 9360, "m1", "r2", "stopped", "churn.stop present")
+    assert "9360" not in bk["tried"]  # stopped before it ran: this head is tried again after the stop lifts
+
+
+def test_prune_drops_moved_closed_and_batched_due_prs_and_times_out_the_rest(churn):
+    old = "2026-01-01T00:00Z"
+    st = {"rebless": {"batch": {"prs": [3]}}, "auto_rebless": {"due": {
+        "1": {"head": "a", "t": iso_now(churn)}, "2": {"head": "b", "t": iso_now(churn)},
+        "3": {"head": "c", "t": iso_now(churn)}, "4": {"head": "d", "t": old}, "5": {"head": "e", "t": iso_now(churn)}}}}
+    snap = {"1": pr(head="a2"), "2": pr(state="closed", head="b"), "3": pr(head="c"), "4": pr(head="d"), "5": pr(head="e")}
+    notes = churn.auto_rebless_prune(st, snap)
+    bk = st["auto_rebless"]
+    assert list(bk["due"]) == ["5"]  # 1 moved, 2 closed, 3 joined the batch, 4 waited too long
+    assert bk["tried"]["4"]["outcome"] == "waited too long" and "#4 waited over" in notes[0]
+
+
+def test_prune_books_a_dead_runner_and_releases_the_landing_hold_when_its_pr_moves_on(churn):
+    st = {"auto_rebless": {"running": {"run_id": "r9", "pr": 7, "head": "h7", "pid": -1},
+                           "landing": {"pr": 8, "head": "m8", "t": iso_now(churn)}}}
+    notes = churn.auto_rebless_prune(st, {"8": pr(head="m8", ms="blocked")})
+    bk = st["auto_rebless"]
+    assert bk["running"] is None and bk["tried"]["7"]["outcome"] == "crashed" and "crashed" in notes[0]
+    assert bk["landing"]["pr"] == 8  # still open at the pushed head, CI running: the hold stays
+    for snap in ({"8": pr(head="m8", state="closed", merged=True)}, {"8": pr(head="x9")}, {"8": pr(head="m8", ms="dirty")}):
+        st["auto_rebless"]["landing"] = {"pr": 8, "head": "m8", "t": iso_now(churn)}
+        churn.auto_rebless_prune(st, snap)
+        assert "landing" not in st["auto_rebless"]  # merged / moved / conflicting again: the next one may go
+
+
+@pytest.mark.parametrize("extra, b, why", [
+    ({"workers_paused": "owner"}, {"verdict": "GREEN", "free_slots": 1}, "workers paused"),
+    ({"auto_rebless": {"landing": {"pr": 8, "head": "m", "t": "x"}}}, {"verdict": "GREEN", "free_slots": 1}, "has not landed"),
+    ({}, {"verdict": "YELLOW", "free_slots": 0}, "no free heavy slot"),
+    ({"auto_rebless": {"running": {"run_id": "r", "pr": 3, "pid": 99}}}, {"verdict": "GREEN", "free_slots": 1}, "running r"),
+])
+def test_the_lane_holds_for_pause_landing_box_and_a_live_run(churn, extra, b, why):
+    assert why in churn.auto_rebless_hold({**extra}, b)
+    assert churn.auto_rebless_hold({}, {"verdict": "GREEN", "free_slots": 1}) is None
+
+
+def test_the_lane_starts_the_oldest_due_pr_detached_and_books_it_before_the_spawn(churn, monkeypatch):
+    green = {"verdict": "GREEN", "free_slots": 1}
+    put(churn, auto_rebless={"due": {"20": {"head": "h20", "branch": "churn/2-x", "issue": 2, "files": GM, "t": "2026-12-09T02:00Z"},
+                                     "10": {"head": "h10", "branch": "churn/1-x", "issue": 1, "files": GM, "t": "2026-12-09T01:00Z"}}})
+    snap = {"10": pr(head="h10", branch="churn/1-x"), "20": pr(head="h20", branch="churn/2-x")}
+    monkeypatch.setattr(churn, "now", lambda: churn.dt.datetime(2026, 12, 9, 3, tzinfo=churn.dt.timezone.utc))
+    assert churn.auto_rebless_lane(green, snap, dry_run=True) == ["mechanical rebless of #10 (2 golden files conflict)"]
+    spawned = []
+    out = churn.auto_rebless_lane(green, snap, spawn=lambda unit, cmd, cwd, logf, props: spawned.append(cmd) or 4242)
+    assert out == ["mechanical rebless of #10 (2 golden files conflict)"] and spawned[0][-2] == "_rebless"
+    bk = churn.load_state()["auto_rebless"]
+    rid = spawned[0][-1]
+    assert bk["running"] == {"run_id": rid, "pr": 10, "head": "h10", "t": bk["running"]["t"], "pid": 4242}
+    assert bk["tried"]["10"]["head"] == "h10" and list(bk["due"]) == ["20"]
+    meta = json.loads((churn.RUNS / rid / "meta.json").read_text())
+    assert meta["rebless_pr"] == 10 and meta["lane"] == "auto-rebless" and "pr" not in meta  # never a model fix run
+    assert churn.auto_rebless_lane(green, snap, spawn=lambda *a: pytest.fail("one at a time")) == []
+
+
+def test_a_pr_the_gate_is_reblessing_is_not_batched(churn):
+    st = {"prs": [], "queue": [], "auto_rebless": {"running": {"run_id": "r", "pr": 101}}}
+    owed = churn.rebless_owed(st, rb_snap(3), files=lambda n, h: {SNAPF}, conflicts=lambda n: [SNAPF])
+    assert [(o["pr"], o["batchable"]) for o in owed] == [(100, True), (101, False), (102, True)]
+
+
+def test_quality_counts_the_gates_reblesses_apart_from_model_fix_runs(churn, tmp_path):
+    runs = tmp_path / "runs"
+    for rid, t, outcome in (("rebless-1-a", "2026-10-15T02:00Z", "pushed"), ("rebless-2-a", "2026-10-15T03:00Z", "gates red"),
+                            ("rebless-3-a", "2026-10-15T04:00Z", "stopped"), ("rebless-4-a", "2026-10-14T04:00Z", "pushed")):
+        (runs / rid).mkdir(parents=True)
+        (runs / rid / "meta.json").write_text(json.dumps({"run_id": rid, "lane": "auto-rebless", "rebless_pr": 1, "t": t}))
+        (runs / rid / "result.json").write_text(json.dumps({"outcome": outcome}))
+    q = churn.quality(churn.dt.date(2026, 10, 15), [], runs_dir=runs, files=lambda n: [], classify=lambda i: {})["quality"]
+    assert q["mechanical"] == {"rebless": 1, "rebless_fallback": 1} and q["fix_runs"] == 0
+
+
+def test_the_status_line_shows_the_lane(churn):
+    st = {"auto_rebless": {"due": {"5": {}}, "landing": {"pr": 4}, "history": [{"t": iso_now(churn), "outcome": "pushed"},
+                                                                                {"t": iso_now(churn), "outcome": "gates red"}]}}
+    assert churn.auto_rebless_status_line(st) == ("mechanical rebless: 1 pushed, 1 left to workers in 24 h; due #5; "
+                                                  "waiting for #4 to land")
+
+
+FAKE_BLESS = '''import pathlib
+text = "".join(pathlib.Path(f).read_text() for f in ("code.py", "other.py") if pathlib.Path(f).exists())
+for d in ("tests/golden_master_audit", "tests/golden_master_zero_dep_audit"):
+    pathlib.Path(d).mkdir(parents=True, exist_ok=True)
+    pathlib.Path(d, "snap.json").write_text(text)
+'''
+
+
+def _golden_conflict_repos(tmp_path, churn, monkeypatch, pr_code=None):
+    """origin (bare) + V6 clone: main and PR branch churn/7-x both re-blessed snap.json for different code changes."""
+    origin, v6 = tmp_path / "origin.git", tmp_path / "v6"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(v6)], check=True, capture_output=True)
+    for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+        _git(v6, "config", k, v)
+    _git(v6, "checkout", "-q", "-b", "main")
+    box = v6 / "tests/tools/box"
+    box.mkdir(parents=True)
+    for name in ("golden-lock.sh", "heavy-run.sh"):
+        (box / name).write_text('#!/bin/sh\nexec "$@"\n')
+        (box / name).chmod(0o755)
+    (v6 / "tests/tools/crucible_check.py").write_text(FAKE_BLESS)
+    (v6 / "tests/tools/pr_gates.py").write_text("import os, sys\nsys.exit(int(os.environ.get('FAKE_GATES_RC', '0')))\n")
+    (v6 / "code.py").write_text("x = 1\n")
+
+    def bless():
+        subprocess.run([churn.sys.executable, "tests/tools/crucible_check.py"], cwd=v6, check=True)
+    bless()
+    _git(v6, "add", "-A"), _git(v6, "commit", "-q", "-m", "base"), _git(v6, "push", "-q", "origin", "main")
+    _git(v6, "checkout", "-q", "-b", "churn/7-x")
+    (v6 / "other.py").write_text("y = 2\n")
+    if pr_code:
+        (v6 / "code.py").write_text(pr_code)
+    bless()
+    _git(v6, "add", "-A"), _git(v6, "commit", "-q", "-m", "pr"), _git(v6, "push", "-q", "origin", "churn/7-x")
+    head = _git(v6, "rev-parse", "HEAD")
+    _git(v6, "checkout", "-q", "main")
+    (v6 / "code.py").write_text("x = 3\n")
+    bless()
+    _git(v6, "add", "-A"), _git(v6, "commit", "-q", "-m", "main moves"), _git(v6, "push", "-q", "origin", "main")
+    wts = tmp_path / "wts"
+    wts.mkdir()
+    monkeypatch.setattr(churn, "V6", v6)
+    monkeypatch.setattr(churn, "WT", wts)
+    monkeypatch.setattr(churn, "SELFSCAN_PY", churn.sys.executable)
+    monkeypatch.setattr(churn, "nudge_tick", lambda: None)
+    # the run fetches GitHub's pull/<n>/head ref: a plain repo has none, so point one at the branch
+    _git(origin, "update-ref", "refs/pull/7/head", "refs/heads/churn/7-x")
+    return v6, origin, wts, head
+
+
+def _rebless_meta(churn, wts, head, rid="rebless-7-t"):
+    rd = churn.RUNS / rid
+    rd.mkdir(parents=True)
+    meta = {"run_id": rid, "lane": "auto-rebless", "rebless_pr": 7, "pr_branch": "churn/7-x", "head": head, "issue": 1,
+            "files": [], "t": churn.iso(churn.now()), "worktree": str(wts / f"_{rid}")}
+    (rd / "meta.json").write_text(json.dumps(meta))
+    return rid
+
+
+def test_the_rebless_run_merges_main_reblesses_and_pushes_a_merge_commit(churn, tmp_path, monkeypatch):
+    _, origin, wts, head = _golden_conflict_repos(tmp_path, churn, monkeypatch)
+    rid = _rebless_meta(churn, wts, head)
+    put(churn, auto_rebless={"running": {"run_id": rid, "pr": 7, "head": head}})
+    churn.cmd_rebless_run(argparse.Namespace(run_id=rid))
+    res = json.loads((churn.RUNS / rid / "result.json").read_text())
+    assert res["outcome"] == "pushed", res
+    for leg in ("golden_master_audit", "golden_master_zero_dep_audit"):  # both sides' code, blessed once
+        assert _git(origin, "show", f"churn/7-x:tests/{leg}/snap.json") == "x = 3\ny = 2"
+    parents = _git(origin, "rev-list", "--parents", "-n", "1", "churn/7-x").split()
+    assert parents[1] == head and parents[2] == _git(origin, "rev-parse", "main")  # an ordinary merge commit, not forced
+    bk = churn.load_state()["auto_rebless"]
+    assert bk["running"] is None and bk["landing"]["head"] == parents[0] and bk["history"][-1]["outcome"] == "pushed"
+    assert list(wts.iterdir()) == []  # scratch tree removed
+
+
+@pytest.mark.parametrize("why", ["hand", "gates", "moved"])
+def test_the_rebless_run_never_pushes_when_anything_is_off(churn, tmp_path, monkeypatch, why):
+    _, origin, wts, head = _golden_conflict_repos(tmp_path, churn, monkeypatch,
+                                                  pr_code="x = 2\n" if why == "hand" else None)
+    if why == "gates":
+        monkeypatch.setenv("FAKE_GATES_RC", "1")
+    rid = _rebless_meta(churn, wts, "0000000000000000" if why == "moved" else head)
+    churn.cmd_rebless_run(argparse.Namespace(run_id=rid))
+    res = json.loads((churn.RUNS / rid / "result.json").read_text())
+    assert res["outcome"] == {"hand": "not golden-only", "gates": "gates red", "moved": "moved"}[why]
+    assert _git(origin, "rev-parse", "churn/7-x") == head and list(wts.iterdir()) == []  # PR branch untouched
+    if why == "hand":
+        assert "code.py" in res["detail"]
