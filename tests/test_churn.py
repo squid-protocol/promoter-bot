@@ -5867,9 +5867,9 @@ def test_gzipped_goldens_are_regenerated_not_hand_written(churn):
     assert churn.hand_written(files + ["gitgalaxy/core/calls_out.py", "data/raw.gz"]) == ["gitgalaxy/core/calls_out.py", "data/raw.gz"]
 
 
-def test_size_buckets_split_5_6_7_and_8_plus(churn):
-    assert [churn.size_bucket(n) for n in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 40)] == [
-        "1-2", "1-2", "1-2", "3-4", "3-4", "5", "6", "7", "8+", "8+", "8+"]
+def test_size_buckets_split_5_6_7_8_9_and_10_plus(churn):
+    assert [churn.size_bucket(n) for n in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 40)] == [
+        "1-2", "1-2", "1-2", "3-4", "3-4", "5", "6", "7", "8", "9", "10+", "10+"]
 
 
 def test_quality_counts_merged_prs_by_size_first_pass_and_the_days_fix_causes(churn, tmp_path):
@@ -5888,16 +5888,22 @@ def test_quality_counts_merged_prs_by_size_first_pass_and_the_days_fix_causes(ch
     meta("d1", "2026-10-14T01:00Z", 4)                                    # PR 4: a PR fix the day before
     meta("d2", "2026-10-14T05:00Z", 4, task="Fix PR #4: conflicts with main")
     (runs / "d2" / "cause.json").write_text(json.dumps({"cause": "conflict"}))
+    meta("e1", "2026-10-15T01:00Z", 5)                                    # PRs 5-7: 8, 9 and 12 files, first pass
+    meta("f1", "2026-10-15T01:00Z", 6)
+    meta("g1", "2026-10-15T01:00Z", 7)
     files = {1: ["a.py", "tests/golden_master_audit/x.json"], 2: ["a.py", "b.py", "c.py", "d.py", "e.py"],
-             3: ["a.py"], 4: [f"m{i}.py" for i in range(7)]}
+             3: ["a.py"], 4: [f"m{i}.py" for i in range(7)], 5: [f"n{i}.py" for i in range(8)],
+             6: [f"o{i}.py" for i in range(9)], 7: [f"p{i}.py" for i in range(12)]}
     asked = []
-    out = churn.quality(churn.dt.date(2026, 10, 15), [{"number": n} for n in (1, 2, 3, 4)], runs_dir=runs,
+    out = churn.quality(churn.dt.date(2026, 10, 15), [{"number": n} for n in (1, 2, 3, 4, 5, 6, 7)], runs_dir=runs,
                         files=files.get, classify=lambda items: asked.extend(items) or {"b2": "env"})
-    assert out["first_pass"] == {"merged": 4, "first_pass": 2}  # PR 3's precheck retry is not a fix run: first pass
+    assert out["first_pass"] == {"merged": 7, "first_pass": 5}  # PR 3's precheck retry is not a fix run: first pass
     q = out["quality"]
     assert q["by_size"]["1-2"] == {"merged": 2, "fixed": 0}  # the golden file does not count; a precheck retry is not a fix
     assert q["by_size"]["5"] == {"merged": 1, "fixed": 1} and q["by_size"]["7"] == {"merged": 1, "fixed": 1}  # PR 4: 7 files
-    assert q["by_size"]["6"] == q["by_size"]["8+"] == {"merged": 0, "fixed": 0} and "6+" not in q["by_size"]  # 6, 7, 8+ apart
+    assert q["by_size"]["6"] == {"merged": 0, "fixed": 0} and "6+" not in q["by_size"]  # 6, 7, 8, 9, 10+ apart
+    assert q["by_size"]["8"] == q["by_size"]["9"] == q["by_size"]["10+"] == {"merged": 1, "fixed": 0}  # PRs 5, 6, 7
+    assert "8+" not in q["by_size"]  # 2026-12-09: the 8+ lump is split
     assert q["causes"] == {"env": 1} and q["fix_runs"] == 1  # d2 started the day before
     assert [i["id"] for i in asked] == ["b2"] and "main was red" in asked[0]["report"]
     assert json.loads((runs / "b2" / "cause.json").read_text())["cause"] == "env"  # cached: never asked twice
