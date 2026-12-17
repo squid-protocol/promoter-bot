@@ -139,3 +139,15 @@ def test_ensure_branch_switches_a_clean_tree_back_and_refuses_a_dirty_one(churn,
 
 def test_the_launch_prompt_offers_continuing_only_where_it_applies(churn):
     assert "Continue: now" in churn.CONTINUE_NOTE and "Fill this PR first" in churn.CONTINUE_NOTE
+
+
+def test_a_continuation_is_not_held_behind_its_own_sessions_pr(churn, monkeypatch):
+    """hold_sibling_slices (2026-11-04) holds new work of an issue behind its open unapproved PR; a `now` continuation
+    was chosen by the PR's own worker for a slice sharing none of its files, and must launch while the cache is warm."""
+    monkeypatch.setattr(churn, "pr_changed_files", lambda n, head: {"src/a.py"})
+    monkeypatch.setattr(churn, "blocked_by", lambda x, snap, state: True)
+    st = {"prs": [{"number": 7, "issue": 70}],
+          "queue": [item(70, continue_of="r1", task="CONTINUE run r1: next arm"), item(70, task="slice 2 of #70")]}
+    out = churn.hold_sibling_slices(st, {"7": {"state": "open", "head": "h"}})
+    assert len(out) == 1 and "after_prs" not in st["queue"][0] and st["queue"][1]["after_prs"] == [7]
+    assert not churn._foldable(st["queue"][0])

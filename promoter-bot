@@ -4950,7 +4950,7 @@ GENERATED_AUTO = ("refill", "followup-next")  # a next slice queued on purpose a
 
 
 def _foldable(x: dict) -> bool:
-    return bool(x.get("issue")) and not x.get("pr") and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold") \
+    return bool(x.get("issue")) and not x.get("pr") and not x.get("continue_of") and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold") \
         and not x.get("main_red_pr") and not str(x.get("task", "")).startswith(("Fix PR", "Main is red:", SHARED_RED_TITLE)) and bool(task_paths(x.get("task", "")))
 
 
@@ -4997,7 +4997,9 @@ CLOSEOUT = _CFG.get("features", {}).get("closeout", True)
 
 
 def _sibling_gateable(x: dict) -> bool:
+    # a continuation's own worker wrote the open PR and chose `now` only for a slice that shares none of its files
     return (bool(x.get("issue")) and not x.get("pr") and not x.get("repo") and x.get("backend") != "agy"
+            and not x.get("continue_of")
             and x.get("lane", "normal") == "normal" and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold", "pr-fix")
             and not x.get("main_red_pr") and not x.get("needs_owner")
             and not str(x.get("task", "")).startswith(("Fix PR", "Main is red:", SHARED_RED_TITLE)))
@@ -10416,8 +10418,9 @@ CONTINUE_OFF_LANES = {"credit", "experiment", "backfill", *RSI_LANES}
 CONTINUE_NOTE = (
     "\n\nContinuing (the driver's `continue_slices`): when your PR is open and a next slice of THIS issue is left (a "
     "Remaining slice, the next checklist line, a same-mechanism sibling) that the context you have loaded suits, end your "
-    "final report with ONE line `Continue: now -- <the next slice, one line>` if it does not need this PR merged first "
-    "(it becomes a NEW branch off origin/main and its own PR), or `Continue: after-merge -- <the next slice>` if it builds "
+    "final report with ONE line `Continue: now -- <the next slice, one line>` if it neither needs this PR's code nor "
+    "changes any hand-written file this PR changes (it becomes a NEW branch off origin/main and its own PR, so a shared "
+    "file would conflict when the second one merges), or `Continue: after-merge -- <the next slice>` if it builds "
     "on this PR. The gate then resumes THIS session for it (after this PR's pre-review check, or after its merge). Leave "
     "the line out when nothing is left or the slice needs a different approach. Fill this PR first: a next slice that "
     "still fits within the file cap belongs in this PR, not in a Continue line.\n")
