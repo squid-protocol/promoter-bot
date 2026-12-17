@@ -250,7 +250,7 @@ LANES = ("normal", "ci", "backfill")
 CRUCIBLE_REPOS = {"estate-crucible", "cics-crucible"}
 QUEUE_KEYS = {"issue", "model", "task", "needs_owner", "backend", "pr", "after_prs", "allow_workflows", "agy_step", "lane", "repo", "after_merge",
               "agy_model", "auto", "note", "parked", "tier", "head", "wait_run", "wait_until", "wait_set", "wait_worker", "scope", "promoted", "rescue",
-              "regraft", "also_prs", "owner_hold", "covered_note", "sibling_hold", "regen_only", "recover"}
+              "regraft", "also_prs", "owner_hold", "covered_note", "sibling_hold", "regen_only", "recover", "continue_of"}
 # Scope labels (scope:core|sweep|frontier|infra) are kept on items for the scorecard; they no longer order or hold work.
 # Tiers, promotion and scope ranks were retired 2026-10-25: the owner's focus decides what launches.
 SCOPES = ("core", "sweep", "frontier", "infra")
@@ -1277,6 +1277,11 @@ def cmd_precheck(a) -> int:
                 e["precheck"] = "sent-back" if retry else ("fail" if problems else "pass")
                 if problems:
                     e["precheck_problems"] = " | ".join(problems)[:900]
+        if not problems and not stale and (ci := continue_item(meta)) and not any(
+                q.get("continue_of") == a.run_id for q in state.get("queue", [])):
+            state.setdefault("queue", []).insert(0, ci)  # passed: the session goes on to its next slice
+            log(f"continue: queued {a.run_id}'s next slice of #{meta['issue']}"
+                + (f" (after PR #{meta['pr']} merges)" if ci.get("after_merge") else ""))
     if retry:
         msg = ("The gate's automatic pre-review check (no reviewer has looked yet) found:\n- " + "\n- ".join(problems)
                + "\nFix exactly these, rerun `tests/tools/box/heavy-run.sh python tests/tools/pr_gates.py --fast`, push to "
@@ -2231,6 +2236,8 @@ def cmd_worker(a) -> int:
         filler = bool(prev.get("filler"))
         issue, model, task = prev["issue"], prev["model"], prev.get("task", "")
         wt, branch = Path(prev["worktree"]), prev["branch"]
+        if not prev.get("repo"):
+            ensure_branch(wt, branch)
         prompt = a.message
     else:
         issue, model, task = a.issue, a.model, a.task or ""
@@ -2254,9 +2261,11 @@ def cmd_worker(a) -> int:
         pr = repo = None
         if getattr(a, "worktree", None):  # a checker works in the tree it checks; a PR fix in the PR's own branch
             wt = Path(a.worktree)
-            branch = a.branch or run(["git", "-C", str(wt), "branch", "--show-current"]).stdout.strip()
             if not wt.is_dir():
                 raise SystemExit(f"--worktree {wt} does not exist")
+            if not getattr(a, "repo", None):
+                ensure_branch(wt, a.branch)
+            branch = a.branch or run(["git", "-C", str(wt), "branch", "--show-current"]).stdout.strip()
             if not getattr(a, "repo", None):
                 _, pr = worktree_pr(str(wt), issue)
                 if pr:
@@ -2292,6 +2301,9 @@ def cmd_worker(a) -> int:
             prompt += SELFCHECK_NOTE
         if not (repo or getattr(a, "repo", None) or getattr(a, "check_of", None)):  # every gitgalaxy run, fixes too
             prompt += FILE_CAP_LAUNCH_NOTE
+        if CONTINUE_SLICES and not (repo or getattr(a, "repo", None) or getattr(a, "check_of", None) or pr or filler
+                                    or getattr(a, "lane", None) in CONTINUE_OFF_LANES):
+            prompt += CONTINUE_NOTE
     if model not in WORKER_BUDGET:
         raise SystemExit(f"model must be one of {sorted(WORKER_BUDGET)}")
     with state_lock():
@@ -2328,7 +2340,8 @@ def cmd_worker(a) -> int:
             raise SystemExit(f"{len(live)} Claude worker(s) already running (cap {cap} for this mix: state.max_workers, or "
                              "rate.workers_burst_extra with no Opus while the block can carry it); --force to override")
         # A send-back finishes work in hand: never capped. Approving a held plan starts the implementation: capped.
-        if model == "opus" and not a.force and not credit and (not resume_of or resume_of.get("status") == "plan-held"):
+        if model == "opus" and not a.force and not credit and (not resume_of or resume_of.get("status") == "plan-held"
+                                                               or getattr(a, "continue_of", None)):
             ocap = plan["opus_cap"] if plan else max_opus(state)
             if live_opus_count(state) >= ocap:
                 raise SystemExit(f"{live_opus_count(state)} Opus worker(s) already running (opus cap {ocap}: "
@@ -2354,6 +2367,10 @@ def cmd_worker(a) -> int:
             "head_start": run(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip() or None,
             "rules_rev": rules_rev(str(wt)),
             **({"filler": True} if filler else {})}
+    if cont := getattr(a, "continue_of", None):  # a continuation: the same session on the issue's next slice
+        meta.update(continue_of=cont, continue_depth=int((resume_of or {}).get("continue_depth") or 0) + 1)
+    elif resume_of and resume_of.get("continue_depth"):  # a send-back of a continuation keeps its depth
+        meta["continue_depth"] = resume_of["continue_depth"]
     if rec := getattr(a, "recover_of", None):  # RECOVERY: this run takes over a dead one
         meta.update(recovered_from=rec, recover_depth=int(_run_meta(rec).get("recover_depth") or 0) + 1)
     with contextlib.suppress(Exception):  # promoter-bot #108: judged at launch, so a focus issue that later closes
@@ -4592,6 +4609,17 @@ def reap_agy(state: dict, r: dict) -> dict:
             "report": str(rd / "report.md"), "review_model": "sonnet"}
 
 
+def continue_ok(meta: dict, r: dict, out: dict) -> bool:
+    """A finished run may continue its session on the next slice: gitgalaxy work, not filler / a checker / a crucible
+    step / a credit, experiment, backfill or RSI run, under the depth cap and the context cap."""
+    if (not CONTINUE_SLICES or meta.get("repo") or meta.get("check_of") or meta.get("filler") or r.get("filler")
+            or r.get("lane") in CONTINUE_OFF_LANES or int(meta.get("continue_depth") or 0) >= CONTINUE_SLICES):
+        return False
+    last = ((out.get("usage") or {}).get("iterations") or [{}])[-1]
+    ctx = sum(int(last.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return ctx <= CONTINUE_MAX_CONTEXT
+
+
 def reap(state: dict) -> list[dict]:
     """Move finished churn workers from `running` to `reports_pending`; ledger + limit detection."""
     done, keep = [], []
@@ -4660,6 +4688,10 @@ def reap(state: dict) -> list[dict]:
                     meta["hand_changed"] = hand
         meta.update(session_id=out.get("session_id"), status=status, cost_usd=round(cost, 2), finished=iso(now()), pr=pr,
                     session_cost_usd=round(session_cost, 4))
+        if (status == "done" and pr and (c := CONTINUE_RE.search(result)) and continue_ok(meta, r, out)):
+            meta["continue"] = {"mode": "after-merge" if c.group(1).lower().startswith("after") else "now",
+                                "task": c.group(2).strip(" *_")[:400]}
+            log(f"continue: run {rid} (PR #{pr}) asks to go on: {meta['continue']['mode']}, {meta['continue']['task'][:120]}")
         if blocked := sandbox_blocked(result):
             meta["sandbox_blocked"] = blocked
             log(f"sandbox: run {rid} was refused {', '.join(blocked)} (add to sandbox.allowed_domains in config.json if "
@@ -4918,7 +4950,7 @@ GENERATED_AUTO = ("refill", "followup-next")  # a next slice queued on purpose a
 
 
 def _foldable(x: dict) -> bool:
-    return bool(x.get("issue")) and not x.get("pr") and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold") \
+    return bool(x.get("issue")) and not x.get("pr") and not x.get("continue_of") and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold") \
         and not x.get("main_red_pr") and not str(x.get("task", "")).startswith(("Fix PR", "Main is red:", SHARED_RED_TITLE)) and bool(task_paths(x.get("task", "")))
 
 
@@ -4965,7 +4997,9 @@ CLOSEOUT = _CFG.get("features", {}).get("closeout", True)
 
 
 def _sibling_gateable(x: dict) -> bool:
+    # a continuation's own worker wrote the open PR and chose `now` only for a slice that shares none of its files
     return (bool(x.get("issue")) and not x.get("pr") and not x.get("repo") and x.get("backend") != "agy"
+            and not x.get("continue_of")
             and x.get("lane", "normal") == "normal" and x.get("auto") not in ("main-red", "shared-red", "rebless-batch", "companion-fold", "pr-fix")
             and not x.get("main_red_pr") and not x.get("needs_owner")
             and not str(x.get("task", "")).startswith(("Fix PR", "Main is red:", SHARED_RED_TITLE)))
@@ -10369,6 +10403,77 @@ def recover_item(state: dict, r: dict, meta: dict, status: str) -> dict | None:
 
 WARM_RESUME_MIN = SENDBACK_RESUME_H * 60 - 5  # resume inside the prompt cache, with 5 min to spare
 
+# Owner 2026-12-17 ("have the agents do more work per PR"): a worker that opened its PR with its context loaded goes on
+# to the next slice of the same issue in the SAME session, instead of that slice waiting for a cold worker. Melek, 30
+# days to 12-17: 838 PRs on 72 issues of 3+ PRs; a merge-chained link was ~30 min of work, ~27 min to merge and ~34 min
+# idle before the next launch, and the plan phase was 25-40% of a chain's spend. The worker ends its report with
+# `Continue: now -- <slice>` (independent: a new branch off origin/main, a new PR, once this PR passes its precheck) or
+# `Continue: after-merge -- <slice>` (builds on this PR: once it merges). The gate resumes the session while the prompt
+# cache is warm, else the item launches like any next slice. `continue_slices` in config.json = how many more PRs one
+# session may open after its first (0 = off); a session past CONTINUE_MAX_CONTEXT tokens is not continued.
+CONTINUE_SLICES = int(_CFG.get("continue_slices", 2))
+CONTINUE_MAX_CONTEXT = 300_000
+CONTINUE_RE = re.compile(r"(?im)^[*_ >-]*Continue[*_ ]*:[*_ ]*(now|after[- ]merge)\b[*_ ]*[:\u2014\u2013-]*\s*(\S.{9,})$")
+CONTINUE_OFF_LANES = {"credit", "experiment", "backfill", *RSI_LANES}
+CONTINUE_NOTE = (
+    "\n\nContinuing (the driver's `continue_slices`): when your PR is open and a next slice of THIS issue is left (a "
+    "Remaining slice, the next checklist line, a same-mechanism sibling) that the context you have loaded suits, end your "
+    "final report with ONE line `Continue: now -- <the next slice, one line>` if it neither needs this PR's code nor "
+    "changes any hand-written file this PR changes (it becomes a NEW branch off origin/main and its own PR, so a shared "
+    "file would conflict when the second one merges), or `Continue: after-merge -- <the next slice>` if it builds "
+    "on this PR. The gate then resumes THIS session for it (after this PR's pre-review check, or after its merge). Leave "
+    "the line out when nothing is left or the slice needs a different approach. Fill this PR first: a next slice that "
+    "still fits within the file cap belongs in this PR, not in a Continue line.\n")
+
+
+def continue_item(meta: dict) -> dict | None:
+    """The queue item that continues a finished run's session on its next slice (meta["continue"], set by reap)."""
+    c = meta.get("continue") or {}
+    if not c.get("task") or not meta.get("pr"):
+        return None
+    after = c.get("mode") == "after-merge"
+    k = int(meta.get("continue_depth") or 0) + 1
+    return {"issue": meta["issue"], "model": meta.get("model") or "sonnet", "needs_owner": False, "continue_of": meta["run_id"],
+            "task": f"CONTINUE run {meta['run_id']} (continuation {k} of {CONTINUE_SLICES}, after PR #{meta['pr']}"
+                    f"{' merges' if after else ''}): {c['task']}",
+            **({"after_prs": [int(meta["pr"])], "after_merge": True} if after else {})}
+
+
+def continue_brief(m: dict, x: dict) -> str:
+    """The message that resumes a session on its next slice: a new branch off origin/main in the same worktree."""
+    c, k = m.get("continue") or {}, int(m.get("continue_depth") or 0) + 1
+    branch = f"churn/{m['issue']}-{now().strftime('%Y%m%dT%H%MZ')}-c{k}"
+    last = k >= CONTINUE_SLICES
+    return (f"CONTINUE (continuation {k} of {CONTINUE_SLICES}): the gate resumed your session for the next slice of "
+            f"#{m['issue']}. Your PR #{m['pr']} " + ("has merged." if c.get("mode") == "after-merge" else
+            "passed its pre-review check and waits for review: leave it alone (fixes for it come as their own run).")
+            + f"\n\nNext slice: {c.get('task') or x.get('task')}\n\n"
+            f"1. In this same worktree, make sure it is clean, then start a NEW branch off current main: `git fetch -q origin`, "
+            f"then `git switch -c {branch} origin/main`. Never commit this slice to the old branch.\n"
+            f"2. Do the slice under the same rules as before (class sweep, gates, ONE new draft PR, `Part of #{m['issue']}`, "
+            f"the Checklist line if it is a checklist item); update your handoff note.\n"
+            f"3. Final report as before. " + ("This is this session's last continuation: write no `Continue:` line; list what "
+            "is left under Remaining slices." if last else "You may end it with one more `Continue:` line.")
+            + FILE_CAP_LAUNCH_NOTE)
+
+
+def ensure_branch(wt, branch: str | None) -> None:
+    """A continuation leaves its session's worktree on a newer branch. A later resume, send-back or PR fix of an earlier
+    run in that tree switches a clean tree back to the run's own branch; never under a live run or uncommitted work."""
+    wt = str(wt)
+    if not branch or not Path(wt).is_dir():
+        return
+    cur = run(["git", "-C", wt, "branch", "--show-current"]).stdout.strip()
+    if not cur or cur == branch or run(["git", "-C", wt, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"]).returncode:
+        return
+    if held_by_live(load_state(), Path(wt), ""):
+        return  # the live run keeps its branch; the caller's own live check refuses the launch
+    if run(["git", "-C", wt, "status", "--porcelain", "--untracked-files=no"]).stdout.strip():
+        raise SystemExit(f"worktree {wt} is on {cur} with uncommitted work, not on {branch}: not switched")
+    if (r := run(["git", "-C", wt, "switch", "-q", branch])).returncode:
+        raise SystemExit(f"could not switch {wt} from {cur} to {branch}: {r.stderr.strip()[:200]}")
+    log(f"worktree {wt} switched back from {cur} to {branch} (a continuation had moved it on)")
+
 
 def direct_spec(state: dict, snap: dict, x: dict) -> dict | None:
     """How the gate can launch item x itself, or None if a model tick must write its brief (owner 2026-10-16: ~330 of
@@ -10389,6 +10494,13 @@ def direct_spec(state: dict, snap: dict, x: dict) -> dict | None:
         return {"worktree": m["worktree"], "branch": m.get("branch"), "plan": False, "brief": brief, "recover": m["run_id"],
                 "repo": m.get("repo"), **({"lane": x["lane"]} if x.get("lane") else {}),
                 **({"resume_run": m["run_id"]} if warm else {})}
+    if x.get("continue_of"):  # the same session goes on to the issue's next slice while its cache is warm
+        m = tree(_run_meta(str(x["continue_of"])))
+        if m and m.get("session_id") and m.get("status") == "done" and (t := parse_iso(m.get("finished"))) and (
+                now() - t < dt.timedelta(minutes=WARM_RESUME_MIN)):
+            return {"worktree": m["worktree"], "branch": m.get("branch"), "plan": False, "resume_run": m["run_id"],
+                    "continue_of": m["run_id"], "brief": continue_brief(m, x)}
+        return fresh_spec(state, snap, {k: v for k, v in x.items() if k != "continue_of"})  # cold: a fresh worker
     if x.get("regraft"):  # a fresh branch off current main, made at launch (direct_launches)
         return {"worktree": None, "branch": None, "plan": False, "fresh": True, "brief": x["task"]}
     if x.get("pr"):
@@ -10496,7 +10608,8 @@ def direct_launches(b: dict, snap: dict, dry_run: bool = False) -> list[str]:
         ok, _ = (True, "") if plan else pace_allows(state, x.get("model", "sonnet"))
         if not ok:
             break
-        what = (f"recovery of {spec['recover']}" + (" (warm resume)" if spec.get("resume_run") else "")
+        what = (f"continuation of {spec['continue_of']} (warm resume)" if spec.get("continue_of") else
+                f"recovery of {spec['recover']}" + (" (warm resume)" if spec.get("resume_run") else "")
                 if spec.get("recover") else
                 f"PR fix #{x['pr']}" + (" (warm resume)" if spec.get("resume_run") else " (regraft)" if spec.get("fresh")
                                         else "") if x.get("pr") else "backfill resume" if spec.get("lane") else
@@ -10508,7 +10621,8 @@ def direct_launches(b: dict, snap: dict, dry_run: bool = False) -> list[str]:
             with contextlib.redirect_stdout(open(os.devnull, "w")):
                 if spec.get("resume_run"):
                     cmd_worker(argparse.Namespace(resume_run=spec["resume_run"], message=spec["brief"], force=False,
-                                                  plan=False, recover_of=spec.get("recover")))
+                                                  plan=False, recover_of=spec.get("recover"),
+                                                  continue_of=spec.get("continue_of")))
                 else:
                     if spec.get("fresh"):
                         wt, branch = new_worktree(x["issue"], now().strftime("%Y%m%dT%H%MZ") + "-regraft")
