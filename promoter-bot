@@ -650,6 +650,193 @@ def gh_json(path: str):
     return json.loads(r.stdout)
 
 
+# ---------- local model (Ollama) backend (owner 2026-12-17) ----------
+# Small one-shot judgements can run on the owner's GPU instead of Claude. config.json "local_llm" (all optional):
+#   {"url": "http://127.0.0.1:11434", "model": "gemma4:12b", "num_ctx": 16384, "timeout_s": 180,
+#    "fallback": "haiku", "shadow": ["followup"]}
+# A job's model setting (cause_model, lesson_model) of "local" uses that model, "local:<name>" another Ollama model.
+# A failed local call falls back to the Claude `fallback` model, so a busy or stopped Ollama never drops a job.
+# "shadow" names jobs the local model judges alongside Claude WITHOUT acting: both answers go to local-shadow.jsonl and
+# `churn local shadow` scores the agreement against chance, before any job is switched over.
+LOCAL_CFG = {"url": "http://127.0.0.1:11434", "model": "gemma4:12b", "num_ctx": 16384, "timeout_s": 180,
+             "fallback": "haiku", "shadow": [], **(_CFG.get("local_llm") or {})}
+LOCAL_SHADOW = H / "local-shadow.jsonl"
+SHADOW_PER_PASS = 2  # local calls per gate pass, so a slow GPU never holds the gate long
+
+
+def is_local(model: str | None) -> bool:
+    return bool(model) and (model == "local" or model.startswith("local:"))
+
+
+def local_llm(prompt: str, model: str | None = None, timeout: float | None = None) -> str | None:
+    """The local model's JSON-mode reply to one prompt, or None (Ollama down, busy past the timeout, bad reply)."""
+    name = model.split(":", 1)[1] if model and model.startswith("local:") else LOCAL_CFG["model"]
+    body = json.dumps({"model": name, "messages": [{"role": "user", "content": prompt}], "stream": False,
+                       "format": "json", "think": False, "options": {"num_ctx": int(LOCAL_CFG["num_ctx"]),
+                                                                     "temperature": 0}}).encode()
+    req = urllib.request.Request(LOCAL_CFG["url"].rstrip("/") + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or float(LOCAL_CFG["timeout_s"])) as r:
+            return str(json.loads(r.read())["message"]["content"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log(f"local model {name}: no answer ({str(e)[:120]})", quiet=True)
+        return None
+
+
+def ask_model(model: str, prompt: str, timeout: float = 600) -> str | None:
+    """One prompt, one reply text: Ollama for "local[:name]" (falling back to Claude), else a `claude -p` call."""
+    if is_local(model):
+        if (text := local_llm(prompt, model)) is not None:
+            return text
+        model = LOCAL_CFG["fallback"]
+    r = run([CLAUDE, "-p", "--model", model, "--output-format", "json"], input=prompt, timeout=timeout)
+    try:
+        return str(json.loads(r.stdout)["result"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def json_object(text: str | None) -> dict | None:
+    """The first {...} object in a model's reply, or None."""
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        got = json.loads(re.search(r"\{.*\}", text or "", re.S).group(0))
+        return got if isinstance(got, dict) else None
+    return None
+
+
+def shadow_on(job: str) -> bool:
+    return job in (LOCAL_CFG.get("shadow") or [])
+
+
+def shadow_record(entry: dict) -> None:
+    with contextlib.suppress(OSError), open(LOCAL_SHADOW, "a") as fh:
+        fh.write(json.dumps({"t": iso(now()), **entry}) + "\n")
+
+
+FOLLOWUP_PROMPT = """A pull request that worked on a GitHub issue was just merged. Decide whether the issue is now finished.
+Rules: the issue is finished ("close") only if the merged PR, together with what the issue already records as done, meets
+ALL of the issue's acceptance criteria / unticked checklist lines. If anything the issue asks for is still left, or the PR
+says work remains ("partial", "next", "left", "follow-up"), the answer is "open", and "next" names the next PR-sized slice
+in one sentence, taken from what the PR or issue says is left. When unsure, answer "open".
+Reply with ONLY a JSON object: {"decision": "close" or "open", "next": "<one sentence, empty when close>",
+"why": "<at most 20 words>"}
+
+ISSUE #%(issue)s: %(ititle)s
+%(ibody)s
+
+MERGED PR #%(pr)s: %(ptitle)s
+%(pbody)s
+"""
+
+
+def shadow_followup(f: dict) -> dict:
+    """The local model's close/open call on one merged-PR followup (never acted on)."""
+    issue = f.get("issue")
+    out = {"job": "followup", "by": "local", "pr": f["pr"], "issue": issue, "model": LOCAL_CFG["model"]}
+    if not issue:
+        return {**out, "skipped": "no issue"}
+    try:
+        i = gh_json(f"repos/{REPO}/issues/{issue}")
+        p = gh_json(f"repos/{REPO}/pulls/{f['pr']}")
+    except (RuntimeError, ValueError) as e:
+        return {**out, "skipped": f"github: {str(e)[:80]}"}
+    if i.get("state") == "closed":
+        return {**out, "skipped": "issue already closed"}
+    t0 = time.monotonic()
+    got = json_object(local_llm(FOLLOWUP_PROMPT % {
+        "issue": issue, "ititle": i.get("title", ""), "ibody": (i.get("body") or "")[:9000],
+        "pr": f["pr"], "ptitle": p.get("title", ""), "pbody": (p.get("body") or "")[:5000]}))
+    secs = round(time.monotonic() - t0, 1)
+    if not got or got.get("decision") not in ("close", "open"):
+        return {**out, "skipped": "no usable answer", "secs": secs}
+    return {**out, "decision": got["decision"], "next": str(got.get("next") or "")[:300],
+            "why": str(got.get("why") or "")[:200], "secs": secs}
+
+
+def shadow_followups(state: dict) -> list[str]:
+    """Gate step: the local model judges up to SHADOW_PER_PASS new merged followups, outside the state lock."""
+    if not shadow_on("followup"):
+        return []
+    todo = [f for f in state.get("followups", []) if f.get("kind") == "merged" and not f.get("shadowed")]
+    done, notes = [], []
+    for f in todo[:SHADOW_PER_PASS]:
+        rec = shadow_followup(f)
+        shadow_record(rec)
+        done.append(f["pr"])
+        notes.append(f"local shadow followup #{f['pr']}: " + (rec.get("decision") or f"skipped ({rec.get('skipped')})"))
+    if done:
+        with edit_state() as st:
+            for g in st.get("followups", []):
+                if g["pr"] in done:
+                    g["shadowed"] = True
+    return notes
+
+
+def shadow_report(days: float = 30) -> dict:
+    """Agreement of the local model with Claude's decisions per job, with the chance baseline (always answering
+    Claude's most common decision)."""
+    since = iso(now() - dt.timedelta(days=days))
+    rows = []
+    with contextlib.suppress(OSError):
+        for ln in LOCAL_SHADOW.read_text().splitlines():
+            with contextlib.suppress(ValueError):
+                if (e := json.loads(ln)).get("t", "") >= since:
+                    rows.append(e)
+    out: dict = {}
+    for job in sorted({e.get("job") for e in rows if e.get("job")}):
+        local = {e["pr"]: e for e in rows if e.get("job") == job and e.get("by") == "local" and e.get("decision")}
+        claude = {e["pr"]: e for e in rows if e.get("job") == job and e.get("by") == "claude"}
+        pairs = [(local[k], claude[k]) for k in local if k in claude]
+        n = len(pairs)
+        agree = sum(a["decision"] == b["decision"] for a, b in pairs)
+        counts = collections.Counter(b["decision"] for _, b in pairs)
+        out[job] = {"local_answers": len(local),
+                    "local_skipped": sum(1 for e in rows if e.get("job") == job and e.get("skipped")),
+                    "claude_answers": len(claude), "paired": n,
+                    "agreement": round(agree / n, 3) if n else None,
+                    "chance": round(max(counts.values()) / n, 3) if n else None,
+                    "confusion": dict(collections.Counter(f"local {a['decision']} / claude {b['decision']}"
+                                                          for a, b in pairs)),
+                    "median_secs": statistics.median([a["secs"] for a, _ in pairs if a.get("secs") is not None] or [0]),
+                    "disagreements": [{"pr": a["pr"], "issue": a.get("issue"), "local": a["decision"],
+                                       "claude": b["decision"], "local_why": a.get("why"),
+                                       "claude_note": (b.get("note") or "")[:160]}
+                                      for a, b in pairs if a["decision"] != b["decision"]][-10:]}
+    return out
+
+
+def cmd_local(a) -> int:
+    if a.action == "status":
+        print(json.dumps({**LOCAL_CFG, "shadow_log": str(LOCAL_SHADOW),
+                          "jobs_on_local": {k: _CFG.get(k) for k in ("cause_model", "lesson_model")
+                                            if is_local(_CFG.get(k))}}, indent=1))
+        return 0
+    if a.action == "test":
+        t0 = time.monotonic()
+        got = json_object(local_llm('Reply with ONLY this JSON: {"ok": true}', a.model))
+        print(f"{a.model or LOCAL_CFG['model']}: {'OK' if got and got.get('ok') else 'FAILED'} "
+              f"in {time.monotonic() - t0:.1f} s")
+        return 0 if got and got.get("ok") else 1
+    rep = shadow_report(a.days)
+    if not rep:
+        print(f"no shadow pairs yet in {LOCAL_SHADOW}" + ("" if LOCAL_CFG.get("shadow") else
+                                                          ' (shadow is off: set local_llm.shadow ["followup"])'))
+        return 0
+    for job, r in rep.items():
+        if r["paired"]:
+            print(f"{job}: local agrees with Claude on {r['agreement']:.0%} of {r['paired']} "
+                  f"(chance {r['chance']:.0%}); median {r['median_secs']} s; {r['local_skipped']} skipped")
+        else:
+            print(f"{job}: {r['local_answers']} local answers, {r['claude_answers']} Claude answers, none paired yet")
+        for k, v in r["confusion"].items():
+            print(f"  {k}: {v}")
+        for d in r["disagreements"]:
+            print(f"  PR #{d['pr']} (issue #{d['issue']}): local {d['local']} ({d['local_why']}) vs Claude "
+                  f"{d['claude']} ({d['claude_note']})")
+    return 0
+
+
 def worktree_pr(wt: str, issue: int | None = None) -> tuple[str, int | None]:
     """(the worktree's current branch, the open PR that already holds its work, or None). #5237/#5251: a worker cut
     off by a limit had pushed and opened a draft on a renamed branch; the resumed worker was told "nothing pushed yet",
@@ -2808,10 +2995,9 @@ def grade_lessons(lessons: list[str], rules: dict[str, str], ask=None) -> list[d
 def ask_lesson_grades(items: list[dict], model: str | None = None) -> dict:
     out: dict = {}
     for i in range(0, len(items), 40):
-        r = run([CLAUDE, "-p", "--model", model or _CFG.get("lesson_model", "haiku"), "--output-format", "json"],
-                input=LESSON_PROMPT + json.dumps(items[i:i + 40]), timeout=600)
-        with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
-            out.update(json.loads(re.search(r"\{.*\}", json.loads(r.stdout)["result"], re.S).group(0)))
+        got = json_object(ask_model(model or _CFG.get("lesson_model", "haiku"),
+                                    LESSON_PROMPT + json.dumps(items[i:i + 40])))
+        out.update(got or {})
     return out
 
 
@@ -11291,6 +11477,9 @@ def cmd_tick(a) -> int:
                 with contextlib.suppress(Exception):
                     bots = queue_bot_pr_red(st, snap) if host_role("bot_prs") else []
                 relabelled = fix_merge_labels(st, snap)
+            with contextlib.suppress(Exception):  # local-model shadow: judged outside the state lock, never acted on
+                for note in shadow_followups(load_state()):
+                    log(note, quiet=True)
             if reds:
                 log("queued main-red fixes (ci lane): " + ", ".join(reds))
             if bots:
@@ -11810,12 +11999,7 @@ def classify_causes(items: list[dict], model: str = CAUSE_MODEL) -> dict[str, st
     label is counted as unlabelled, never guessed)."""
     out: dict[str, str] = {}
     for i in range(0, len(items), CAUSE_BATCH):
-        r = run([CLAUDE, "-p", "--model", model, "--output-format", "json"],
-                input=CAUSE_PROMPT + json.dumps(items[i:i + CAUSE_BATCH]), timeout=600)
-        try:
-            text = json.loads(r.stdout)["result"]
-            got = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
-        except (ValueError, KeyError, TypeError, AttributeError):
+        if (got := json_object(ask_model(model, CAUSE_PROMPT + json.dumps(items[i:i + CAUSE_BATCH])))) is None:
             continue
         out.update({str(k): v for k, v in got.items() if v in FIX_CAUSES})
     return out
@@ -12826,6 +13010,10 @@ def cmd_followup(a) -> int:
             raise SystemExit(f"no followup for #{a.number}")
         st["followups"] = [g for g in st["followups"] if g is not f]
         queued = None if getattr(a, "closed", False) else requeue_next_slice(st, f, getattr(a, "next", None))
+    if shadow_on("followup") and f.get("kind") == "merged":  # Claude's call, for `churn local shadow`
+        shadow_record({"job": "followup", "by": "claude", "pr": f["pr"], "issue": f.get("issue"),
+                       "decision": "close" if getattr(a, "closed", False) else "open",
+                       "next": (getattr(a, "next", None) or "")[:300], "note": (a.note or "")[:300]})
     log(f"followup #{a.number} done" + (f": {a.note[:160]}" if a.note else "") + (f"; {queued}" if queued else ""))
     return 0
 
@@ -13215,6 +13403,10 @@ def main() -> int:
     fp.add_argument("--note")
     fp.add_argument("--next", help="the issue stays open: what the next slice should do (queued at the front)")
     fp.add_argument("--closed", action="store_true", help="the issue was closed (or needs nothing more): queue nothing")
+    lo = sub.add_parser("local", help="the local (Ollama) model: config, a test call, or the shadow agreement report")
+    lo.add_argument("action", choices=["status", "test", "shadow"])
+    lo.add_argument("--model", help="for test: local:<ollama model> (default local_llm.model)")
+    lo.add_argument("--days", type=float, default=30, help="for shadow: look back this many days")
     rv = sub.add_parser("review", help="a reviewed worker report leaves reports_pending")
     rv.add_argument("action", choices=["done"])
     rv.add_argument("run_id")
@@ -13387,6 +13579,8 @@ def main() -> int:
         return cmd_agy(a)
     if a.cmd == "pr":
         return cmd_pr(a)
+    if a.cmd == "local":
+        return cmd_local(a)
     if a.cmd == "followup":
         return cmd_followup(a)
     if a.cmd == "policy":

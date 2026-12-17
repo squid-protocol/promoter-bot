@@ -176,6 +176,20 @@ scratch worktree, take main's golden masters, re-bless both legs with `crucible_
   `quality.mechanical` counts `rebless` (pushed) and `rebless_fallback` (left to a worker). `promoter-bot status` shows
   the lane on one line.
 
+## The local model lane
+
+Small one-shot judgements can run on a local GPU through [Ollama](https://ollama.com) instead of Claude. Settings go in
+`config.json` under `local_llm` (all optional): `url` (default `http://127.0.0.1:11434`), `model` (`gemma4:12b`),
+`num_ctx`, `timeout_s`, `fallback` (the Claude model used when the local call fails, default `haiku`) and `shadow`.
+
+- `cause_model` / `lesson_model` set to `"local"` (or `"local:<ollama model>"`) send the fix-run cause labels and the
+  lesson grades to the local model. A failed call falls back to Claude, so a busy or stopped Ollama drops nothing.
+- `"shadow": ["followup"]`: the gate asks the local model whether each merged "Part of" PR finished its issue (two per
+  pass, outside the state lock) and never acts on the answer. `churn followup done` records Claude's decision beside
+  it in `local-shadow.jsonl`. `churn local shadow` reports the agreement against chance (always giving Claude's most
+  common answer) and lists the disagreements, so a job moves to the local model only on evidence.
+- `churn local status` shows the settings; `churn local test` makes one call and times it.
+
 ## License
 
 MIT License. Copyright (c) 2026 Joe Esquibel / Squid Protocol. See [LICENSE](LICENSE).
