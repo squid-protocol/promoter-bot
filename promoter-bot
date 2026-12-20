@@ -6293,6 +6293,40 @@ def tend_bot_prs(gh=None, sh=None, open_issue=None, gate_probe=None) -> list[str
     return lines
 
 
+ORPHAN_PR_MIN_AGE_MIN = 15  # skip a push mid-flight: give a live run time to claim its own PR before we do
+
+
+def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
+    """`reap()` only watches PRs its OWN finished runs opened (it walks this host's `running` list), so a PR on a
+    churn/<issue>- branch that this host never launched -- another host's churn, an older/forked build, a run whose
+    launch record was lost -- is invisible to review-then-merge forever: no reviewed_head, no fix, no merge, no
+    close, even while shepherd correctly flags it `shepherd:needs-fix` or strips an unattributable `shepherd:merge`
+    (gitgalaxy #11544/#11497/#11549/#11557, found 2026-12-20: none ever entered state["prs"] or churn-log.md here).
+    Adopt any such PR with the same bare shape reap() itself writes for a self-opened one, so it joins the normal
+    review queue next tick. Skip one whose issue a live run here already has (it may be about to open/claim this PR
+    itself) and one younger than ORPHAN_PR_MIN_AGE_MIN (still mid-push). Returns log lines."""
+    gh = gh or gh_json
+    live_issues = {r.get("issue") for r in state.get("running", [])}
+    lines = []
+    for pr in gh(f"repos/{REPO}/pulls?state=open&per_page=100"):
+        m = re.match(r"churn/(\d+)-", str((pr.get("head") or {}).get("ref") or ""))
+        if not m:
+            continue
+        n, issue = pr.get("number"), int(m[1])
+        if issue in live_issues:
+            continue
+        opened = parse_iso(pr.get("created_at"))
+        if not opened or now() - opened < dt.timedelta(minutes=ORPHAN_PR_MIN_AGE_MIN):
+            continue
+        with edit_state() as st:
+            if any(pr_num(p) == n for p in st.get("prs", [])):
+                continue
+            st.setdefault("prs", []).append({"number": n, "issue": issue,
+                                             "note": "adopted: open churn/ branch PR this host never launched"})
+        lines.append(f"PR #{n} (#{issue}): adopted for review -- a churn/ branch PR none of this host's runs opened")
+    return lines
+
+
 def bot_pr_red_brief(n: int | str, ref: str, names: str, k: int | str) -> str:
     return (f"Bot PR #{n} (branch `{ref}`) is still red after a rerun ({names}), so its auto-merge is blocked. Never "
             f"push to the bot branch: it is rebuilt from main. Read its failures (`tests/tools/ci_digest.py {n}`) and "
@@ -11548,6 +11582,9 @@ def cmd_tick(a) -> int:
                     log(line)
             with contextlib.suppress(Exception):
                 for line in (tend_bot_prs() if host_role("bot_prs") else []):
+                    log(line)
+            with contextlib.suppress(Exception):  # an orphan bug must never stop the gate
+                for line in adopt_orphan_prs(state):
                     log(line)
             with contextlib.suppress(Exception):  # a nudge bug must never stop the gate
                 for line in (reconcile_nudge(state, snap) if host_role("bot_prs") else []):
