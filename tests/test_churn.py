@@ -5441,6 +5441,28 @@ def test_a_starved_focus_refills_the_next_checklist_line_of_idle_focus_issues(ch
     assert churn.focus_refill(churn.load_state()) == [] and churn.load_state()["queue"] == []  # another host's claim
 
 
+def test_focus_refill_also_queues_a_linked_prerequisites_checklist_line(churn, monkeypatch):
+    # 2026-12-20: #11612 was linked as a prerequisite of #11193 and in_focus() let it launch, but focus_refill
+    # never read it (it only scanned focus.issues), so no queue item for its checklist ever existed and both
+    # live workers kept pulling #11193's own per-program grind instead. Prerequisites must be refilled too, and
+    # read before the focus issue itself so a starved sweep doesn't keep losing to it.
+    body = "- [x] first part\n- [ ] second part\n"
+    issues = {6072: {"number": 6072, "state": "open", "title": "the focus issue", "body": body, "labels": []},
+              9001: {"number": 9001, "state": "open", "title": "the class sweep", "body": body,
+                     "labels": [{"name": "scope:sweep"}]}}
+    reads = []
+    monkeypatch.setattr(churn, "gh_json", lambda path: reads.append(path) or issues[int(path.rsplit("/", 1)[1])])
+    monkeypatch.setattr(churn, "host_skips", lambda i: None)
+    monkeypatch.setattr(churn, "foreign_claim", lambda i: None)
+    f = {**_focus(churn, monkeypatch, issues=[6072]),
+         "prereqs": [{"issue": 9001, "for": 6072, "reason": "r", "by": "owner", "t": churn.iso(churn.now())}]}
+    put(churn, focus=f)
+    out = churn.focus_refill(churn.load_state())
+    q = churn.load_state()["queue"]
+    assert [x["issue"] for x in q] == [9001, 6072]  # the prerequisite is read (and queued) ahead of the focus issue
+    assert len(out) == 2 and all(line.startswith("focus refill") for line in out)
+
+
 def _parked(churn, issue, source="followup #9000", task=None, days=0):
     return {"issue": issue, "task": task or f"#{issue} next slice after #9000", "source": source,
             "t": churn.iso(churn.now() - churn.dt.timedelta(days=days))}

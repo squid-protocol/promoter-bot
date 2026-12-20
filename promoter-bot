@@ -7934,12 +7934,21 @@ FOCUS_THIN = 2  # this few open focus issues left after dropping closed ones pag
 
 
 def focus_refill(state: dict) -> list[str]:
-    """Queue the next checklist line of starved focus issues (see FOCUS_REFILL_READS). Returns log lines."""
+    """Queue the next checklist line of starved focus issues and their prerequisites (see FOCUS_REFILL_READS).
+    Prerequisites are read first: `in_focus` already lets a linked prerequisite (e.g. a scope:sweep class-sweep
+    issue) launch, but until 2026-12-20 nothing ever queued its checklist line, because this loop only scanned
+    focus.issues -- a prerequisite could sit "eligible" forever while its focus issue's own per-program grind kept
+    both workers busy and starved it out by never giving it a queue item to pick. Returns log lines."""
     if not focus_on(state) or state.get("workers_paused") or QUOTA_MODE != "ok":
         return []
     busy = {x.get("issue") for k in ("queue", "running", "reports_pending") for x in state.get(k, [])}
     checked = focus_cfg(state).get("refill_checked") or {}
-    due = [n for n in focus_issues(state) if n not in busy and n != ladder_anchor(state)
+    candidates, cseen = [], set()
+    for n in [p["issue"] for p in focus_prereqs(state)] + focus_issues(state):
+        if n not in cseen:
+            cseen.add(n)
+            candidates.append(n)
+    due = [n for n in candidates if n not in busy and n != ladder_anchor(state)
            and not ((t := parse_iso(checked.get(str(n)))) and now() - t < dt.timedelta(hours=FOCUS_REFILL_EVERY_H))]
     out, items, seen, closed, stale_by = [], [], {}, [], {}
     for n in due[:FOCUS_REFILL_READS]:
