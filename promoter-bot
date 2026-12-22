@@ -5890,34 +5890,18 @@ def gate_alerts(state: dict, b: dict, snap: dict) -> None:
 
 # Owner 2026-10-23: a #6072 fault probe looped forever under -ftraceall and its trace.txt filled the root disk from
 # /tmp/gitgalaxy-scratch at ~75 MB/s (~100 GB); every Claude session then failed with ENOSPC and ticks did nothing for
-# 2.5 h. disk-red pages only when the disk is almost full, far too late for a 75 MB/s writer, so this watches the scratch
-# tree itself: over max_gb the owner is paged and GnuCOBOL containers older than any honest step are removed (`docker rm
+# 2.5 h. disk-red pages only when the disk is almost full, far too late for a 75 MB/s writer, so this watches the disk's
+# free space: when it drops by jump_gb, GnuCOBOL containers older than any honest step are removed (`docker rm
 # -f` needs only the docker group, though the looping process inside runs as root; the worker's pkill was refused).
 SCRATCH_DEFAULT = {"path": "/tmp/gitgalaxy-scratch", "max_gb": 50, "reap": True, "reap_after_min": 30,
                    "image": "gitgalaxy-gnucobol", "idle_h": 24, "sweep_every_h": 1, "sweep_dirs": ["claude"],
-                   "keep": ["locks", "ci-digest", "bg"]}
+                   "keep": ["locks", "ci-digest", "bg"], "target_gb": 35, "evict_idle_h": 3, "evict_min_gb": 0.1,
+                   "jump_gb": 20}
+SCRATCH_STUCK_H = 3
 
 
 def scratch_cfg(state: dict) -> dict:
     return {**SCRATCH_DEFAULT, **{k: v for k, v in (state.get("scratch_watch") or {}).items() if k in SCRATCH_DEFAULT}}
-
-
-def scratch_usage(path: str) -> tuple[float, list[tuple[float, str]]] | None:
-    """(total GB, the biggest dirs three levels down as (GB, path)); None when it can't be measured."""
-    try:
-        r = run(["ionice", "-c3", "nice", "du", "-xk", "-d3", path], timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    sizes = []
-    for line in r.stdout.splitlines():
-        kb, _, p = line.partition("\t")
-        if kb.isdigit():
-            sizes.append((int(kb) / 1024**2, p))
-    total = next((gb for gb, p in sizes if p.rstrip("/") == path.rstrip("/")), None)
-    if total is None:
-        return None
-    depth = path.rstrip("/").count("/") + 3
-    return total, sorted((s for s in sizes if s[1].count("/") == depth), reverse=True)[:3]
 
 
 def proof_containers(image: str) -> list[tuple[str, str, float]]:
@@ -5973,64 +5957,236 @@ def paths_in_use(root: str) -> set[str]:
     return used
 
 
-def scratch_sweep(cfg: dict) -> list[str]:
-    """Remove idle worker scratch; one log line when anything went."""
-    base = cfg["path"].rstrip("/")
-    if not os.path.isdir(base):
-        return []
-    cutoff = time.time() - cfg["idle_h"] * 3600
-    used = paths_in_use(base)
-    cands = [e.path for e in os.scandir(base) if e.is_file(follow_symlinks=False) and e.name not in cfg["keep"]]
-    for d in cfg["sweep_dirs"]:
-        with contextlib.suppress(OSError):
-            cands += [e.path for e in os.scandir(f"{base}/{d}")]
-    gone, stuck = [], []
-    for p in sorted(cands):
-        if any(u == p or u.startswith(p + "/") for u in used) or newer_than(p, cutoff):
+# Owner 2026-12-22: "have the scratch folder deleted as needed into the system, thats the real flaw". The tree stood at
+# 219 GB (limit 50) and the gate only paged: one file under 24 h old kept a whole per-issue dir (claude/11193, worked on
+# daily), nothing was removed for being over the limit, and measuring took longer than its 120 s, so the watch went
+# silent on 12-21. So `churn _scratch` runs detached, hourly or at once when the disk loses jump_gb, and deletes:
+# 1) what is idle for idle_h, inside a busy per-issue dir too; 2) while over max_gb, the longest-idle dirs of
+# evict_min_gb or more, idle for evict_idle_h, down to target_gb. It never touches `keep`, a path a process has open or
+# names on its command line, or a git checkout with uncommitted or unpushed work. It pages only if still over the limit.
+def scratch_entries(base: str, cfg: dict) -> tuple[float, dict[tuple[str, ...], list[float]]]:
+    """(total GB, {unit: [GB, newest mtime]}). A unit is what one removal takes: an entry of a dir in a sweep_dirs dir
+    (claude/11193/sib1), else an entry of base. A dir's own mtime counts only while it is empty: removing one entry
+    renews it. Hard links count once."""
+    units: dict[tuple[str, ...], list[float]] = {}
+    seen: set[tuple[int, int]] = set()
+    total = 0.0
+    stack: list[tuple[str, tuple[str, ...], float]] = [(base, (), 0.0)]
+    while stack:
+        path, key, born = stack.pop()
+        deep = 0 if not key else 3 if key[0] in cfg["sweep_dirs"] else 1
+        empty = True
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    empty = False
+                    try:
+                        s = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    gb = s.st_blocks * 512 / 1024**3
+                    is_dir = e.is_dir(follow_symlinks=False)
+                    if s.st_nlink > 1 and not is_dir:
+                        if (s.st_dev, s.st_ino) in seen:
+                            gb = 0.0
+                        seen.add((s.st_dev, s.st_ino))
+                    total += gb
+                    k = (*key, e.name) if not key or len(key) < deep else key
+                    if is_dir:
+                        stack.append((e.path, k, s.st_mtime))
+                        if len(k) < (3 if k[0] in cfg["sweep_dirs"] else 1):
+                            continue  # a container of units, not one
+                    u = units.setdefault(k, [0.0, 0.0])
+                    u[0] += gb
+                    if not is_dir:
+                        u[1] = max(u[1], s.st_mtime)
+        except OSError:
             continue
+        if empty and key:
+            u = units.setdefault(key, [0.0, 0.0])
+            u[1] = max(u[1], born)
+    return total, units
+
+
+def paths_named(root: str) -> set[str]:
+    """Paths under root on some process's command line: `--work <scratch>/x` is in use between two files."""
+    found = set()
+    for pid in os.listdir("/proc"):
+        if pid.isdigit() and int(pid) != os.getpid():
+            with contextlib.suppress(OSError):
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+                found.update(m.rstrip("/.") for m in re.findall(re.escape(root.rstrip("/")) + r"/[^\s\0'\"=:;,)]+", cmd))
+    return found
+
+
+def unsaved_git(path: str) -> bool:
+    """A git checkout at path or up to two levels down holds uncommitted changes or commits on no remote. A repo with
+    no remote is a test fixture. Unreadable counts as unsaved."""
+    dirs = [path]
+    for _ in range(3):
+        nxt = []
+        for d in dirs:
+            if os.path.lexists(f"{d}/.git"):
+                git = ["git", "-C", d]
+                try:
+                    if not run([*git, "remote"], timeout=30).stdout.strip():
+                        continue
+                    dirty = run([*git, "status", "--porcelain"], timeout=120)
+                    ahead = run([*git, "log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"], timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    return True
+                if dirty.returncode or ahead.returncode or dirty.stdout.strip() or ahead.stdout.strip():
+                    return True
+                continue
+            with contextlib.suppress(OSError), os.scandir(d) as it:
+                nxt += [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        dirs = nxt
+    return False
+
+
+def scratch_clean(cfg: dict, dry_run: bool = False) -> dict:
+    """One pass (dry_run: remove nothing, say what would go): {total_gb, left_gb, idle, evicted, kept_git, stuck, biggest}; paths are relative to cfg path."""
+    base, t0 = cfg["path"].rstrip("/"), time.time()
+    out: dict = {"total_gb": 0.0, "left_gb": 0.0, "idle": [], "evicted": [], "kept_git": [], "stuck": [], "biggest": []}
+    if not os.path.isdir(base):
+        return out
+    total, units = scratch_entries(base, cfg)
+    left = total
+
+    def remove(rel: str, gb: float, cutoff: float, bucket: str) -> bool:
+        nonlocal left
+        p = f"{base}/{rel}"
+        # checked now, not when the scan began: that was minutes ago
+        busy = paths_in_use(base) | paths_named(base)
+        inside = {u for u in busy if u.count("/") >= base.count("/") + 2}  # a process in claude/x holds all of x
+        if any(u == p or u.startswith(p + "/") for u in busy) or any(p.startswith(u + "/") for u in inside) \
+                or newer_than(p, cutoff):
+            return False
         if os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(p, ignore_errors=True)  # files a root container wrote can refuse; reported, not fatal
-        else:
+            if unsaved_git(p):
+                out["kept_git"].append(rel)
+                return False
+            if not dry_run:
+                shutil.rmtree(p, ignore_errors=True)  # files a root container wrote can refuse; reported, not fatal
+        elif not dry_run:
             with contextlib.suppress(OSError):
                 os.unlink(p)
-        (stuck if os.path.lexists(p) else gone).append(p.removeprefix(base + "/"))
-    if not gone and not stuck:
-        return []
-    return [f"scratch sweep: removed {len(gone)} idle (> {cfg['idle_h']} h) entr{'y' if len(gone) == 1 else 'ies'} "
-            f"under {base}" + (f": {', '.join(gone[:8])}" + (" ..." if len(gone) > 8 else "") if gone else "")
-            + (f"; could not fully remove {', '.join(stuck[:5])}" if stuck else "")]
+        if not dry_run and os.path.lexists(p):
+            out["stuck"].append(rel)
+            return False
+        out[bucket].append(rel)
+        left -= gb
+        return True
+
+    units = {k: v for k, v in units.items() if k[0] not in cfg["keep"]}
+    idle_cut = t0 - cfg["idle_h"] * 3600
+    swept = {k: v for k, v in units.items() if k[0] in cfg["sweep_dirs"] or os.path.isfile(f"{base}/{k[0]}")}
+    groups: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    for k in swept:
+        groups.setdefault(k[:2], []).append(k)
+    for g, ks in sorted(groups.items()):
+        if g[0] in cfg["sweep_dirs"] and len(g) == 1:
+            continue  # the empty sweep dir itself
+        old = [k for k in ks if units[k][1] < idle_cut]
+        if len(old) == len(ks) and remove("/".join(g), sum(units[k][0] for k in ks), idle_cut, "idle"):
+            for k in ks:
+                del units[k]
+            continue
+        for k in old if len(ks) > 1 or ks[0] != g else []:
+            if remove("/".join(k), units[k][0], idle_cut, "idle"):
+                del units[k]
+    if left > cfg["max_gb"]:
+        for k, (gb, newest) in sorted(units.items(), key=lambda kv: kv[1][1]):
+            hours = cfg["evict_idle_h"] if k[0] in cfg["sweep_dirs"] else max(cfg["idle_h"], cfg["evict_idle_h"])
+            if left <= cfg["target_gb"]:
+                break
+            if gb >= cfg["evict_min_gb"] and newest < t0 - hours * 3600 \
+                    and remove("/".join(k), gb, t0 - hours * 3600, "evicted"):
+                del units[k]
+    out["kept_git"] = sorted(set(out["kept_git"]))
+    out.update(total_gb=round(total, 1), left_gb=round(left, 1), minutes=round((time.time() - t0) / 60, 1),
+               biggest=[f"{'/'.join(k)} {v[0]:.0f} GB" for k, v in
+                        sorted(units.items(), key=lambda kv: -kv[1][0])[:3] if v[0] >= 1])
+    return out
 
 
-def scratch_sweep_if_due(state: dict, cfg: dict) -> list[str]:
-    last = parse_iso(state.get("scratch_sweep_at"))
-    if not cfg["idle_h"] or (last and now() - last < dt.timedelta(hours=cfg["sweep_every_h"])):
-        return []
+def scratch_line(cfg: dict, r: dict) -> str | None:
+    """The log line of a pass; None when it removed nothing and the tree is under the limit."""
+    over = r["left_gb"] > cfg["max_gb"]
+    if not (r["idle"] or r["evicted"] or r["stuck"] or over):
+        return None
+    some = lambda xs: ", ".join(xs[:6]) + (" ..." if len(xs) > 6 else "")  # noqa: E731
+    return (f"scratch: {r['total_gb']:.0f} -> {r['left_gb']:.0f} GB (limit {cfg['max_gb']})"
+            + (f"; removed {len(r['idle'])} idle > {cfg['idle_h']} h: {some(r['idle'])}" if r["idle"] else "")
+            + (f"; over the limit, removed {len(r['evicted'])} more: {some(r['evicted'])}" if r["evicted"] else "")
+            + (f"; kept, unsaved git work: {some(r['kept_git'])}" if r["kept_git"] else "")
+            + (f"; could not fully remove {some(r['stuck'])}" if r["stuck"] else "")
+            + (f"; STILL OVER, biggest left: {', '.join(r['biggest'])}" if over else ""))
+
+
+def cmd_scratch(a) -> int:
+    """`churn _scratch`: one cleaning pass, detached from the tick; only one at a time."""
+    cfg = scratch_cfg(load_state())
+    if a.dry_run:
+        r = scratch_clean(cfg, dry_run=True)
+        print(json.dumps(r, indent=1), scratch_line(cfg, r), sep="\n")
+        return 0
+    with open(H / "scratch.lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        reaped = []
+        if a.reap and cfg["reap"]:  # the disk fell fast: stop a runaway writer before the scan, which takes minutes
+            reaped = [f"{name} ({mins:.0f} min)" for cid, name, mins in proof_containers(cfg["image"])
+                      if mins >= cfg["reap_after_min"] and run(["docker", "rm", "-f", cid], timeout=60).returncode == 0]
+            log(f"scratch: the disk lost {cfg['jump_gb']}+ GB since the last pass; removed proof containers: "
+                + (", ".join(reaped) or "none old enough"))
+        r = scratch_clean(cfg)
+        if line := scratch_line(cfg, r):
+            log(line)
+        with edit_state() as st:
+            st["scratch"] = {**(st.get("scratch") or {}), "done": iso(now()), "free_gb": disk_free_gb(cfg["path"]),
+                             **{k: r[k] for k in ("total_gb", "left_gb", "minutes") if k in r}}
+        if r["left_gb"] > cfg["max_gb"]:
+            notify("scratch-big", f"churn: scratch still at {r['left_gb']:.0f} GB after cleaning",
+                   f"{line}\nEverything left is in use, recent, or unsaved git work. A runaway writer fills the disk "
+                   "and stops every Claude session; check it now.", priority="urgent", cooldown_h=3, tags="floppy_disk")
+    return 0
+
+
+def disk_free_gb(path: str) -> float | None:
+    try:
+        return round(shutil.disk_usage(path).free / 1024**3, 1)
+    except OSError:
+        return None
+
+
+def scratch_kick(state: dict, spawn=None) -> str | None:
+    """Start a cleaning pass when one is due: every sweep_every_h, or at once when the disk has lost jump_gb since the
+    last pass. Costs the tick one statvfs. Pages when passes stop finishing. Returns why it started one."""
+    cfg, s = scratch_cfg(state), state.get("scratch") or {}
+    if not cfg["idle_h"] or not os.path.isdir(cfg["path"]):
+        return None
+    started, done, free = parse_iso(s.get("started")), parse_iso(s.get("done")), disk_free_gb(cfg["path"])
+    since = started or done
+    if since and (not done or done < since) and now() - since > dt.timedelta(hours=SCRATCH_STUCK_H):
+        notify("scratch-stuck", "churn: scratch cleaning does not finish", f"No pass has finished since "
+               f"{s.get('done') or 'the first start'} (last start {s.get('started')}).", priority="high", cooldown_h=12)
+    if pid_alive(s.get("pid")) and started and (not done or done < started):
+        return None
+    jump = free is not None and s.get("free_gb") is not None and float(s["free_gb"]) - free >= cfg["jump_gb"]
+    if not jump and started and now() - started < dt.timedelta(hours=cfg["sweep_every_h"]):
+        return None
+    with edit_state() as st:  # booked before the spawn; free_gb too, so one drop starts one pass
+        st["scratch"] = {**(st.get("scratch") or {}), "started": iso(now()), "free_gb": free}
+    pid = (spawn or spawn_detached)(f"churn-scratch-{now().strftime('%Y%m%dT%H%M%SZ')}",
+                                    [sys.executable, SELF, "_scratch", *(["--reap"] if jump else [])], TICK_CWD,
+                                    H / "scratch.out", [f"RuntimeMaxSec={SCRATCH_STUCK_H * 3600}",
+                                                        "IOSchedulingClass=best-effort", "IOSchedulingPriority=7"])
     with edit_state() as st:
-        st["scratch_sweep_at"] = iso(now())
-    return scratch_sweep(cfg)
-
-
-def scratch_watch(state: dict) -> list[str]:
-    """Log lines when the scratch tree is over its limit (after reaping stale proof containers and paging), plus the
-    hourly idle sweep's line; else []."""
-    cfg = scratch_cfg(state)
-    swept = scratch_sweep_if_due(state, cfg)
-    usage = scratch_usage(cfg["path"])
-    if usage is None or usage[0] < cfg["max_gb"]:
-        return swept
-    total, top = usage
-    reaped = []
-    if cfg["reap"]:
-        for cid, name, mins in proof_containers(cfg["image"]):
-            if mins >= cfg["reap_after_min"] and run(["docker", "rm", "-f", cid], timeout=60).returncode == 0:
-                reaped.append(f"{name} ({mins:.0f} min)")
-    line = (f"scratch watch: {cfg['path']} is {total:.0f} GB (limit {cfg['max_gb']}); biggest: "
-            + ", ".join(f"{p} {gb:.0f} GB" for gb, p in top)
-            + (f"; removed proof containers: {', '.join(reaped)}" if reaped else "; no stale proof container to remove"))
-    notify("scratch-big", f"churn: scratch at {total:.0f} GB", line.removeprefix("scratch watch: ")
-           + "\nA runaway writer fills the disk and stops every Claude session; check it now.",
-           priority="urgent", cooldown_h=1, tags="floppy_disk")
-    return swept + [line]
+        st["scratch"]["pid"] = pid
+    return "the disk is filling" if jump else "due"
 
 
 def guarded_tick(fn) -> int:
@@ -7744,6 +7900,7 @@ FOCUS_EXEMPT_LANES = (*RSI_LANES, "experiment")
 DRIFT_EVERY_H = 6
 STARVE_PASSES = 2
 STARVE_PAGE = 6
+STARVE_ASK_MIN = 30  # 2026-12-22: 129 of a week's 245 starvation asks came within 15 min of the one before
 FILLER_MAX = 4
 FILLER_QUEUE_MAX = 4
 FILLER_HOURS_MAX = 12
@@ -7854,6 +8011,12 @@ def filler_open(state: dict) -> bool:
 
 def starving(state: dict) -> bool:
     return int(focus_cfg(state).get("idle_passes", 0)) >= STARVE_PASSES
+
+
+def starve_just_asked(state: dict, needs: dict) -> bool:
+    """Starvation is the only need and the tick was asked about it under STARVE_ASK_MIN ago: no model call for it alone."""
+    t = parse_iso(focus_cfg(state).get("asked"))
+    return list(needs) == ["focus starved"] and bool(t) and now() - t < dt.timedelta(minutes=STARVE_ASK_MIN)
 
 
 def owner_only(what: str) -> None:
@@ -10807,6 +10970,7 @@ def live_settings(state: dict) -> str:
         ("filler_hours_max", FILLER_HOURS_MAX), ("prereq_max", PREREQ_MAX), ("wait_max_h", WAIT_MAX_H),
         ("focus_wait_max_min", FOCUS_WAIT_MAX_MIN), ("flake_hours", FLAKE_HOURS),
         ("experiment.budget_usd", exp["budget_usd"]), ("experiment.per_30d", exp["per_30d"]),
+        ("scratch.max_gb", scratch_cfg(state)["max_gb"]), ("starve_ask_min", STARVE_ASK_MIN),
         ("ci.pool", ci_profile_cfg(state)["pool"]), ("ci.backfill_idle_ticks", ci.get("backfill_idle_ticks")),
         ("auto_rebless", "on" if AUTO_REBLESS else "off"), ("auto_rebless_wait_h", AUTO_REBLESS_WAIT_H),
         ("rebless_batch_min", REBLESS_BATCH_MIN),
@@ -11525,6 +11689,8 @@ def run_model_tick(reasons: list[str], model: str, state: dict, b: dict, needs: 
     log(f"model tick ({model}{', API credit' if credit else ''}): " + " | ".join(reasons)[:600])
     with edit_state() as st:
         bump_attempts(st, list(needs))
+        if "focus starved" in needs:
+            st.setdefault("focus", {})["asked"] = iso(now())
     out = model_tick(reasons, model, state, b, credit=credit)
     cost, tokens = run_cost(out)
     result = str(out.get("result") or "")
@@ -11575,8 +11741,7 @@ def cmd_tick(a) -> int:
         state = load_state()
         if not a.dry_run:
             with contextlib.suppress(Exception):  # first: a runaway writer waits out neither a limit nor an outage
-                for line in scratch_watch(state):
-                    log(line)
+                scratch_kick(state)
             if down := unreachable():
                 offline_tick(state, down)
                 return 0
@@ -11860,6 +12025,8 @@ def cmd_tick(a) -> int:
             for k in stalled:
                 log(f"STALLED after {STALL_AFTER} model ticks, needs the owner: {wants[k][:200]}")
         needs = {k: wants[k] for k in active}
+        if starve_just_asked(state, needs) and not a.force:
+            needs = {}  # it stays in `wants`, so its attempt count is kept
         force = ([f"forced: {r}" for r in a.reason or []] or ["forced"]) if a.force else []
         reasons, model = gate(state, b, force, needs, snap)
         if on_credit and not credit_ready(load_state(), True)[0]:  # plan slots look free, but a launch now would be refused
@@ -11909,6 +12076,8 @@ HOLDS = (("pace", "launch held by pace"), ("prs-need-work", "launch held:"), ("p
 def run_kind(meta: dict, runs_dir: Path | None = None) -> str:
     if meta.get("precheck_of"):
         return "precheck_retry"
+    if meta.get("continue_of"):  # the next slice in a warm session: 59 of 161 "send-backs" in the week to 2026-12-22
+        return "new_work"
     if meta.get("resume_of"):
         parent = {}
         with contextlib.suppress(OSError, ValueError):
@@ -12861,6 +13030,9 @@ def cmd_status(a) -> int:
               f"{(state.get('ci_profile') or {}).get('fast_cut_at') or 'never'}")
     print(f"window ${window_usd(state):.2f} / {WINDOW_H}h; learned budget ${usage.get('learned_budget_usd')}; last model tick {state.get('last_model_tick')}")
     print(f"pace: {usage.get('pace') or 'ledger'}; max_workers {max_workers(state)}, max_opus {max_opus(state)}")
+    sc = state.get("scratch") or {}
+    print(f"scratch: {sc.get('left_gb', '?')} GB of {scratch_cfg(state)['max_gb']} after the last pass (was "
+          f"{sc.get('total_gb', '?')}, took {sc.get('minutes', '?')} min, finished {sc.get('done', 'never')})")
     sy = state.get("sync") or {}
     print(f"promoter-bot: {sy.get('head', '?')} ({sy.get('behind', '?')} behind origin/main, checked {sy.get('checked', 'never')}"
           + (f", last update {sy['applied']}" if sy.get("applied") else "")
@@ -13686,6 +13858,9 @@ def main() -> int:
     sv.add_argument("value", nargs="?")
     svr = sub.add_parser("_solver")
     svr.add_argument("run_id")
+    scr = sub.add_parser("_scratch")
+    scr.add_argument("--reap", action="store_true")
+    scr.add_argument("--dry-run", action="store_true", help="remove nothing; print what a pass would remove")
     rbr = sub.add_parser("_rebless")
     rbr.add_argument("run_id")
     rt = sub.add_parser("retro", help="weekly retro: status (default) / now / on / off / set KEY V / size FILE KB")
@@ -13817,6 +13992,8 @@ def main() -> int:
         return cmd_solver(a)
     if a.cmd == "_solver":
         return cmd_solver_run(a)
+    if a.cmd == "_scratch":
+        return cmd_scratch(a)
     if a.cmd == "_rebless":
         return cmd_rebless_run(a)
     if a.cmd == "poll":

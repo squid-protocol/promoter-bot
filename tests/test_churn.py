@@ -2122,6 +2122,7 @@ def test_a_held_plan_approval_is_new_work_not_a_fix_loop(churn):
     _run(churn, "5078-b", status="done")
     assert churn.run_kind({"resume_of": "5078-a"}) == "new_work"
     assert churn.run_kind({"resume_of": "5078-b"}) == "send_back"
+    assert churn.run_kind({"resume_of": "5078-b", "continue_of": "5078-b"}) == "new_work"  # the next slice, warm
 
 
 def _fix_runs(churn, k, rescue=False, expect="#5180"):
@@ -4742,87 +4743,155 @@ def test_goal_tick_asks_once_a_day_about_untracked_programs(churn, monkeypatch):
     assert churn.goal_tick(churn.load_state(), force=True) and churn.load_state()["goal"]["ask"] == []
 
 
-def test_scratch_watch_reaps_stale_proof_containers_and_pages_over_the_limit(churn, monkeypatch):
-    """2026-10-23: a looping traced probe filled the root disk from /tmp/gitgalaxy-scratch; disk-red came too late."""
-    pages, removed = [], []
-    monkeypatch.setattr(churn, "notify", lambda key, title, msg, **kw: pages.append((key, kw.get("priority"))) or True)
-    born = lambda mins: (churn.now() - churn.dt.timedelta(minutes=mins)).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
-    du = {"out": "20971520\t/s/claude/a/b\n1048576\t/s/ci-digest/x/y\n1024\t/s/claude\n99614720\t/s\n"}
-
-    def fake_run(cmd, **kw):
-        if cmd[0] == "ionice":
-            return subprocess.CompletedProcess(cmd, 0, du["out"], "")
-        if cmd[:2] == ["docker", "ps"]:
-            rows = [f"old1\tgitgalaxy-gnucobol:3\tgg-eq-1\t{born(240)}", f"new1\tgitgalaxy-gnucobol:3\tgg-eq-2\t{born(2)}",
-                    f"db2\ticr.io/db2_community/db2\tgitgalaxy-db2\t{born(9000)}"]
-            return subprocess.CompletedProcess(cmd, 0, "\n".join(rows) + "\n", "")
-        if cmd[:3] == ["docker", "rm", "-f"]:
-            removed.append(cmd[3])
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        raise AssertionError(cmd)
-
-    monkeypatch.setattr(churn, "run", fake_run)
-    st = {"scratch_watch": {"path": "/s"}}
-    lines = churn.scratch_watch(st)
-    assert removed == ["old1"]  # only the GnuCOBOL container past reap_after_min; never Db2, never a fresh step
-    assert pages == [("scratch-big", "urgent")]
-    assert "95 GB" in lines[0] and "/s/claude/a/b 20 GB" in lines[0] and "gg-eq-1 (240 min)" in lines[0]
-    du["out"] = "1048576\t/s\n"  # under the limit: silent, nothing removed
-    pages.clear(), removed.clear()
-    assert churn.scratch_watch(st) == [] and pages == [] and removed == []
-    du["out"] = "99614720\t/s\n"
-    assert "no stale proof container" in churn.scratch_watch({"scratch_watch": {"path": "/s", "reap": False}})[0]
-    assert removed == []  # reap off: page only
-
-
-def test_scratch_sweep_removes_idle_worker_dirs_only(churn, monkeypatch, tmp_path):
-    """2026-10-24 (#31 ask 3): ~200 per-run dirs (67 GB) piled up under scratch/claude on nyx; nothing removed them."""
-    import os
+def _scratch(churn, monkeypatch, tmp_path, **cfg):
+    """(cfg, mk): mk(rel, idle hours, MB) writes one file under the scratch tree and ages it and its dirs."""
     base = tmp_path / "scratch"
-    old = churn.time.time() - 30 * 3600
+    (base / "claude").mkdir(parents=True)
+    monkeypatch.setattr(churn, "paths_in_use", lambda root: set())
+    monkeypatch.setattr(churn, "paths_named", lambda root: set())
 
-    def mk(rel, age=old, is_dir=True):
+    def mk(rel, idle_h, mb=0.01):
         p = base / rel
-        if is_dir:
-            (p / "sub").mkdir(parents=True)
-            (p / "sub" / "f").write_text("x")
-            for q in (p / "sub" / "f", p / "sub", p):
-                os.utime(q, (age, age))
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("x")
-            os.utime(p, (age, age))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * int(mb * 1024**2))
+        t = churn.time.time() - idle_h * 3600
+        q = p
+        while q != base:
+            churn.os.utime(q, (t, t))
+            q = q.parent
         return p
 
-    idle, busy, fresh = mk("claude/6166"), mk("claude/4767"), mk("claude/5051")
-    (fresh / "sub" / "new").write_text("recent")  # one recent file anywhere keeps the dir
-    stray = mk("old.log", is_dir=False)
-    kept = [mk("locks"), mk("ci-digest"), mk("other/x")]  # keep list, and dirs outside sweep_dirs, are never swept
-    monkeypatch.setattr(churn, "paths_in_use", lambda root: {str(busy / "sub" / "f")})
-    cfg = churn.scratch_cfg({"scratch_watch": {"path": str(base)}})
-    lines = churn.scratch_sweep(cfg)
-    assert not idle.exists() and not stray.exists()
-    assert busy.exists() and fresh.exists() and all(p.exists() for p in kept)
-    assert "removed 2 idle (> 24 h) entries" in lines[0] and "claude/6166" in lines[0] and "old.log" in lines[0]
-    assert churn.scratch_sweep(cfg) == []  # nothing left to remove: silent
+    mb = 1 / 1024
+    small = {"path": str(base), "max_gb": 50 * mb, "target_gb": 35 * mb, "evict_min_gb": 0.1 * mb}
+    return churn.scratch_cfg({"scratch_watch": {**small, **cfg}}), mk
 
 
-def test_scratch_sweep_runs_hourly_and_can_be_turned_off(churn, monkeypatch):
-    calls = []
-    monkeypatch.setattr(churn, "scratch_sweep", lambda cfg: calls.append(cfg["idle_h"]) or ["swept"])
-    cfg = churn.scratch_cfg({})
-    assert churn.scratch_sweep_if_due({}, cfg) == ["swept"]
-    st = churn.load_state()
-    assert st.get("scratch_sweep_at")
-    assert churn.scratch_sweep_if_due(st, cfg) == []  # within sweep_every_h
-    assert churn.scratch_sweep_if_due({}, churn.scratch_cfg({"scratch_watch": {"idle_h": 0}})) == []
-    assert calls == [24]
+def test_scratch_clean_removes_idle_work_inside_a_busy_issue_dir(churn, monkeypatch, tmp_path):
+    """2026-12-22: one fresh file kept all of claude/11193 (54+ GB), so nothing in it was ever removed."""
+    cfg, mk = _scratch(churn, monkeypatch, tmp_path)
+    gone = [mk("claude/11193/sib1/a/f", 30), mk("claude/11193/old.json", 30), mk("claude/6166/x/f", 30),
+            mk("claude/note.md", 30), mk("loose.log", 30)]
+    kept = [mk("claude/11193/live/f", 1), mk("locks/heavy.slot1", 900), mk("bg/job/f", 900), mk("ltc/f", 900)]
+    r = churn.scratch_clean(cfg)
+    assert not any(p.exists() for p in gone) and all(p.exists() for p in kept) and r["evicted"] == []
+    assert {"claude/11193/sib1", "claude/11193/old.json", "claude/6166", "claude/note.md", "loose.log"} == set(r["idle"])
+    assert not (tmp_path / "scratch/claude/6166").exists() and "removed 5 idle" in churn.scratch_line(cfg, r)
+    r = churn.scratch_clean(cfg)
+    assert r["idle"] == [] and churn.scratch_line(cfg, r) is None  # nothing to say
 
 
-def test_scratch_watch_is_silent_when_the_tree_cannot_be_measured(churn, monkeypatch):
-    monkeypatch.setattr(churn, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "du: cannot access"))
-    monkeypatch.setattr(churn, "notify", lambda *a, **kw: pytest.fail("paged"))
-    assert churn.scratch_watch({}) == []
+def test_scratch_clean_evicts_the_longest_idle_only_while_over_the_limit(churn, monkeypatch, tmp_path):
+    cfg, mk = _scratch(churn, monkeypatch, tmp_path)
+    a, b, c = mk("claude/1/a/f", 20, 20), mk("claude/2/b/f", 10, 20), mk("claude/3/c/f", 5, 20)
+    tiny, live = mk("claude/2/notes.md", 22), mk("claude/4/run/f", 1, 5)
+    other = mk("ltc/f", 23, 5)  # outside sweep_dirs: only after a full idle_h
+    r = churn.scratch_clean(cfg)  # 70 MB, limit 50, target 35: a and b go, c is not needed
+    assert r["evicted"] == ["claude/1/a", "claude/2/b"] and not a.exists() and not b.exists()
+    assert c.exists() and tiny.exists() and live.exists() and other.exists()
+    assert "over the limit, removed 2 more" in churn.scratch_line(cfg, r) and "STILL OVER" not in churn.scratch_line(cfg, r)
+    assert churn.scratch_clean(cfg)["evicted"] == []  # under the limit: hands off
+
+
+def test_scratch_clean_never_takes_what_a_process_uses_or_unsaved_git_work(churn, monkeypatch, tmp_path):
+    cfg, mk = _scratch(churn, monkeypatch, tmp_path)
+    base = cfg["path"]
+    held, named, under = mk("claude/a/h/f", 30, 20), mk("claude/b/work/f", 30, 20), mk("claude/c/x/f", 30, 20)
+    monkeypatch.setattr(churn, "paths_in_use", lambda root: {str(held), f"{base}/claude"})  # a shell in claude/ holds nothing
+    monkeypatch.setattr(churn, "paths_named", lambda root: {f"{base}/claude/b/work/out.json", f"{base}/claude/c"})
+    git = lambda d, *a: subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", *a],  # noqa: E731
+                                       check=True, capture_output=True)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    for name in ("pushed", "unpushed", "dirty", "fixture"):
+        f = mk(f"claude/{name}/wt/f", 0)
+        d = f.parent
+        git(d, "init", "-q")
+        if name != "fixture":
+            git(d, "remote", "add", "origin", str(origin))
+        git(d, "add", "f"), git(d, "commit", "-qm", "x")
+        if name in ("pushed", "dirty"):
+            git(d, "push", "-q", "origin", f"HEAD:{name}"), git(d, "fetch", "-q")
+        if name == "dirty":
+            (d / "new").write_text("x")
+    monkeypatch.setattr(churn, "newer_than", lambda p, cutoff: False)
+    real = churn.scratch_entries
+    monkeypatch.setattr(churn, "scratch_entries", lambda b, c: (lambda t, u: (t, {k: [v[0], 1.0] for k, v in u.items()}))(*real(b, c)))
+    r = churn.scratch_clean(cfg)
+    assert held.exists() and named.exists() and under.exists()
+    assert set(r["idle"]) == {"claude/pushed", "claude/fixture"}
+    left = {p.name for p in (tmp_path / "scratch/claude").iterdir()}
+    assert {"unpushed", "dirty"} <= left and r["kept_git"] and "STILL OVER" in churn.scratch_line(cfg, r)
+
+
+def test_paths_named_reads_command_lines(churn, tmp_path):
+    p = subprocess.Popen([churn.sys.executable, "-c", "import time; time.sleep(30)", "--work", f"{tmp_path}/claude/x/work"])
+    try:
+        churn.time.sleep(0.3)
+        assert f"{tmp_path}/claude/x/work" in churn.paths_named(str(tmp_path))
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_a_scratch_pass_runs_hourly_or_when_the_disk_drops_and_never_twice_at_once(churn, monkeypatch, tmp_path):
+    cfg, _ = _scratch(churn, monkeypatch, tmp_path)
+    free, calls, pages = {"gb": 100.0}, [], []
+    monkeypatch.setattr(churn, "disk_free_gb", lambda path: free["gb"])
+    monkeypatch.setattr(churn, "notify", lambda key, *a, **kw: pages.append(key))
+    put(churn, scratch_watch={"path": cfg["path"]})
+    kick = lambda: churn.scratch_kick(churn.load_state(), spawn=lambda unit, cmd, *a: calls.append(cmd[2:]) or 7)  # noqa: E731
+
+    def mark(**kw):
+        with churn.edit_state() as st:
+            st["scratch"].update(kw)
+
+    ago = lambda **kw: churn.iso(churn.now() - churn.dt.timedelta(**kw))  # noqa: E731
+    assert kick() == "due" and calls == [["_scratch"]]
+    free["gb"] = 10.0
+    assert kick() is None  # that pass is still running
+    mark(done=ago(minutes=-1))
+    assert kick() == "the disk is filling" and calls[-1] == ["_scratch", "--reap"]
+    mark(done=ago(minutes=-1))
+    assert kick() is None  # one drop, one pass; not due for an hour
+    mark(started=ago(hours=2), done=ago(hours=1))
+    assert kick() == "due" and pages == []
+    mark(started=ago(hours=4), done=ago(hours=9))
+    kick()
+    assert pages == ["scratch-stuck"]  # 2026-12-21: the old check timed out and nobody was told
+    put(churn, scratch_watch={"path": cfg["path"], "idle_h": 0})
+    assert kick() is None  # off
+
+
+def test_a_scratch_pass_reaps_a_runaway_first_and_pages_only_when_still_over(churn, monkeypatch, tmp_path):
+    cfg, mk = _scratch(churn, monkeypatch, tmp_path)
+    pages, removed = [], []
+    monkeypatch.setattr(churn, "notify", lambda key, title, msg, **kw: pages.append((key, kw["priority"])))
+    monkeypatch.setattr(churn, "proof_containers", lambda image: [("old1", "gg-eq-1", 240.0), ("new1", "gg-eq-2", 2.0)])
+    monkeypatch.setattr(churn, "run", lambda cmd, **kw: removed.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    put(churn, scratch_watch={k: cfg[k] for k in ("path", "max_gb", "target_gb", "evict_min_gb")})
+    mk("claude/1/a/f", 30, 60)
+    assert churn.cmd_scratch(churn.argparse.Namespace(reap=True, dry_run=False)) == 0
+    assert removed == [["docker", "rm", "-f", "old1"]] and pages == []  # cleaned below the limit: no page
+    assert churn.load_state()["scratch"]["done"]
+    mk("claude/1/a/f", 0, 60)  # being written now: never removed, so the owner hears of it
+    churn.cmd_scratch(churn.argparse.Namespace(reap=False, dry_run=False))
+    assert len(removed) == 1 and pages == [("scratch-big", "urgent")] and mk("claude/1/a/f", 0).exists()
+
+
+def test_a_starvation_ask_is_not_repeated_within_its_gap(churn):
+    ago = lambda m: {"focus": {"asked": churn.iso(churn.now() - churn.dt.timedelta(minutes=m))}}  # noqa: E731
+    need = {"focus starved": "x"}
+    assert churn.starve_just_asked(ago(10), need) and not churn.starve_just_asked(ago(40), need)
+    assert not churn.starve_just_asked({}, need)  # never asked
+    assert not churn.starve_just_asked(ago(10), {**need, "review #1": "y"})  # a model runs anyway: ask along with it
+
+
+def test_a_scratch_dry_run_removes_nothing(churn, monkeypatch, tmp_path, capsys):
+    cfg, mk = _scratch(churn, monkeypatch, tmp_path)
+    put(churn, scratch_watch={"path": cfg["path"]})
+    f = mk("claude/1/a/f", 30)
+    churn.cmd_scratch(churn.argparse.Namespace(reap=False, dry_run=True))
+    assert f.exists() and "claude/1" in capsys.readouterr().out and "scratch" not in churn.load_state()
 
 
 def test_standing_workflow_grant_allows_workflow_edits_but_not_the_shepherds(churn, tmp_path, capsys):
