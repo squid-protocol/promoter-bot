@@ -2613,13 +2613,13 @@ def test_ci_backlog_is_minutes_of_work_over_the_pool(churn):
     started = churn.iso(t - churn.dt.timedelta(minutes=15))
     ip = [{"path": ".github/workflows/det-sweep.yml", "run_started_at": started}]  # half of its 30 min wall time
     b = churn.ci_backlog(st, q, ip)
-    # queued 4*12 + 2*40 + 12 (unknown: the median known cost) = 140; in progress 40 * 0.5 = 20; over 20 runners
-    assert (b["queued_rm"], b["pool"], b["in_progress"]) == (140, 20, 1)
-    assert 19 <= b["active_rm"] <= 20 and 7.9 <= b["backlog_min"] <= 8.0  # iso() keeps minutes: a few seconds more done
+    # queued 4*12 + 2*40 + 12 (unknown: the median known cost) = 140; in progress 40 * 0.5 = 20; over 40 runners
+    assert (b["queued_rm"], b["pool"], b["in_progress"]) == (140, 40, 1)
+    assert 19 <= b["active_rm"] <= 20 and b["backlog_min"] == 4.0  # iso() keeps minutes: a few seconds more done
     assert (b["job_wait_p50"], b["job_wait_n"]) == (3.0, 3)  # the 5 h old wait is outside wait_window_h
-    st["ci_profile_cfg"] = {"pool": 40}
-    assert churn.ci_backlog(st, {**q, "unseen": 7}, None)["backlog_min"] == 7.0  # unseen doubles queued; no in-progress
-    assert churn.ci_backlog({}, {"by_workflow": {"x.yml": 2}}, [])["backlog_min"] == 0.5  # default 5 runner-min
+    st["ci_profile_cfg"] = {"pool": 20}
+    assert churn.ci_backlog(st, {**q, "unseen": 7}, None)["backlog_min"] == 14.0  # unseen doubles queued; no in-progress
+    assert churn.ci_backlog({}, {"by_workflow": {"x.yml": 2}}, [])["backlog_min"] == 0.2  # default 5 runner-min
     st["ci_backlog"] = b
     churn.log_ci_snapshot(st, {**q, "median_wait_min": 1.0})
     row = json.loads(churn.CI_SNAPSHOTS.read_text().splitlines()[-1])
@@ -5047,6 +5047,70 @@ def test_ci_occupancy_counts_jobs_running_inside_queued_runs(churn):
     capped = churn.ci_occupancy({"ci_admission_cfg": {"occupancy_queued_runs": 1}}, runs, gh=gh, queued=queued)
     assert capped["jobs_running"] == 2  # the cap keeps the oldest run, the one with a job on a runner
     assert churn.ci_occupancy({}, runs, gh=gh)["jobs_running"] == 1
+
+
+def _queue_reading(churn, runs, jobs, **cfg):
+    """(ci_queue's raw reading, the corrected one) for queued `runs` whose jobs are `jobs`."""
+    q = churn.ci_queue(gh=lambda path: {"total_count": len(runs), "workflow_runs": runs})
+    seen = q.pop("runs")
+    occ = churn.ci_occupancy({"ci_admission_cfg": cfg}, [], queued=seen,
+                             gh=lambda path: {"jobs": jobs[int(path.split("/runs/")[1].split("/")[0])]})
+    return q, churn.real_queue_wait(q, seen, occ), occ
+
+
+def test_a_queued_run_whose_jobs_are_running_is_not_a_wait(churn):
+    """2026-12-22: GitHub labels a run `queued` while its jobs run; one such run held admission on 161 of 462 holds."""
+    ago = lambda m: churn.iso(churn.now() - dt.timedelta(minutes=m))  # noqa: E731
+    adm = lambda q: churn.ci_admission({}, {"queued_rm": 0, "active_rm": 0}, q)  # noqa: E731
+    run = {"id": 1, "created_at": ago(41), "path": "det-sweep.yml"}
+    raw, q, occ = _queue_reading(churn, [run], {1: [{"status": "completed", "created_at": ago(41)},
+                                                    {"status": "in_progress", "created_at": ago(30)}]})
+    assert "held" in adm(raw) and q["median_wait_min"] == 0.0 and q["run_age_min"] >= 40
+    assert "held" not in adm(q) and adm(q)["admit"] > 0 and churn.fast_cut({}, [], q["median_wait_min"]) is None
+    # a job that only just joined the queue counts from when it joined
+    _, q, _ = _queue_reading(churn, [run], {1: [{"status": "in_progress", "created_at": ago(41)},
+                                                {"status": "queued", "created_at": ago(3)}]})
+    assert 2.9 <= q["median_wait_min"] <= 4.1
+    churn.log_ci_snapshot({"ci_occupancy": occ}, q)
+    row = json.loads(churn.CI_SNAPSHOTS.read_text().splitlines()[-1])
+    assert "queued_run_waits" not in row and row["run_age_min"] == q["run_age_min"]
+
+
+def test_a_real_queue_still_holds_admission(churn):
+    """The 2026-10-23 storm: no job of the queued runs has a runner. Runs past the read cap keep their age."""
+    ago = lambda m: churn.iso(churn.now() - dt.timedelta(minutes=m))  # noqa: E731
+    runs = [{"id": i, "created_at": ago(20)} for i in range(5)]
+    waiting = {i: [{"status": "queued", "created_at": ago(20)}] for i in range(5)}
+    running = {i: [{"status": "in_progress", "created_at": ago(20)}] for i in range(5)}
+    for jobs, cfg in ((waiting, {}), (running, {"occupancy_queued_runs": 1}), ({i: [] for i in range(5)}, {})):
+        _, q, _ = _queue_reading(churn, runs, jobs, **cfg)
+        assert q["median_wait_min"] >= 19 and churn.ci_admission({}, {}, q)["admit"] == 0
+    # a reused reading: what waited then has waited longer since, and one over 30 min old proves nothing
+    q = {"queued": 1, "median_wait_min": 20.0}
+    wait = lambda got, m: churn.real_queue_wait(q, runs[:1], {"queued_run_waits": {"0": got}, "t": ago(m)})  # noqa: E731
+    assert 11.9 <= wait(4.0, 8)["median_wait_min"] <= 13.1 and wait(0.0, 8)["median_wait_min"] == 0.0
+    assert wait(0.0, 45)["median_wait_min"] >= 19 and churn.real_queue_wait(q, runs[:1], {})["median_wait_min"] >= 19
+    assert churn.real_queue_wait({"error": "down"}, [], {}) == {"error": "down"}
+
+
+def test_a_rerun_waits_from_its_own_start_and_dead_runs_are_not_read(churn):
+    ago = lambda m: churn.iso(churn.now() - dt.timedelta(minutes=m))  # noqa: E731
+    runs = [{"id": 1, "created_at": ago(600), "run_started_at": ago(2)},
+            {"id": 2, "created_at": ago(9000), "run_started_at": ago(9000)}]
+    raw, q, occ = _queue_reading(churn, runs, {1: [{"status": "queued", "created_at": ago(2)}]})  # reading 2: KeyError
+    assert (raw["queued"], raw["stale"]) == (1, 1) and raw["median_wait_min"] <= 3.1 and q["median_wait_min"] <= 3.1
+    assert list(occ["queued_run_waits"]) == ["1"]
+
+
+def test_ci_pool_is_one_setting_and_admission_follows_it(churn, monkeypatch, capsys):
+    a = lambda key=None, value=None: churn.argparse.Namespace(key=key, value=value, note=None)  # noqa: E731
+    room = lambda: churn.ci_admission(st := churn.load_state(), churn.ci_backlog(st, {}, []))["room_rm"]  # noqa: E731
+    churn.cmd_config(a())
+    assert "ci.pool = 40 (default)" in capsys.readouterr().out and room() == 0.8 * 40 * 60
+    churn.cmd_config(a("ci.pool", "32"))
+    assert room() == 0.8 * 32 * 60 and "ci.pool 32," in churn.live_settings(churn.load_state())
+    with pytest.raises(SystemExit):
+        churn.cmd_config(a("ci.pool", "0"))
 
 
 def test_admission_sees_how_long_queued_jobs_have_waited(churn):
