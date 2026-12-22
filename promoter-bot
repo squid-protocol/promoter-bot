@@ -6895,6 +6895,12 @@ STALE_QUEUED_H = 3
 CI_QUEUE_PAGES = 3  # #35: the median came from the newest 100 only (biased low in a long queue); read up to 300
 
 
+def run_queued_since(r: dict) -> dt.datetime | None:
+    """When this attempt of a run was queued. A re-run keeps its first attempt's created_at, so a re-run minutes old read
+    as waiting for hours; run_started_at is reset for each attempt."""
+    return parse_iso(r.get("run_started_at")) or parse_iso(r.get("created_at"))
+
+
 def ci_queue(gh=None, ignore=()) -> dict:
     """GitHub Actions runs waiting for a runner: count and median wait (minutes), leaving out runs of the `ignore`
     workflow files. One API call, up to CI_QUEUE_PAGES when more than 100 runs are queued."""
@@ -6915,7 +6921,7 @@ def ci_queue(gh=None, ignore=()) -> dict:
     is_light = [os.path.basename(str(r.get("path", ""))) in set(ignore) for r in runs]
     counted = [r for r, lt in zip(runs, is_light) if not lt]
     light = len(runs) - len(counted)
-    every = sorted((now() - t).total_seconds() / 60 for r in counted if (t := parse_iso(r.get("created_at"))))
+    every = sorted((now() - t).total_seconds() / 60 for r in counted if (t := run_queued_since(r)))
     # 2026-10-16 audit: one run queued for hours (no runner will ever take it) kept the median >= busy_wait_min, so busy
     # mode -- and the hold on normal work -- could never end. Runs queued longer than STALE_QUEUED_H don't count.
     waits = [w for w in every if w < STALE_QUEUED_H * 60]
@@ -6924,11 +6930,36 @@ def ci_queue(gh=None, ignore=()) -> dict:
     unseen = total - len(runs)
     queued = len(counted) - stale + (round(unseen * len(counted) / len(runs)) if runs else unseen)
     by_wf = collections.Counter(os.path.basename(str(r.get("path", ""))) for r in counted
-                                if (t := parse_iso(r.get("created_at"))) and now() - t < dt.timedelta(hours=STALE_QUEUED_H))
+                                if (t := run_queued_since(r)) and now() - t < dt.timedelta(hours=STALE_QUEUED_H))
     return {"queued": max(0, queued), "median_wait_min": round(waits[len(waits) // 2], 1) if waits else 0.0,
             **({"stale": stale} if stale else {}), **({"ignored": light} if light else {}),
             **({"unseen": unseen} if unseen > 0 else {}), "by_workflow": dict(by_wf),
-            "runs": [{"id": r.get("id"), "created_at": r.get("created_at")} for r in runs]}
+            "runs": [{"id": r.get("id"), "created_at": r.get("created_at"), "run_started_at": r.get("run_started_at"),
+                      "light": lt} for r, lt in zip(runs, is_light)]}
+
+
+def real_queue_wait(q: dict, runs: list[dict], occ: dict) -> dict:
+    """`q` with median_wait_min corrected by the jobs ci_occupancy read; the runs' own age stays as run_age_min.
+    2026-12-22: GitHub labels a run `queued` while its jobs run, so its age is not a wait. One such run held admission on
+    161 of a week's 462 queue-wait holds, with PR jobs starting in under a minute. A run in occ's queued_run_waits
+    counts its waiting jobs' median wait (0 when none waits); a run not read keeps its age, so a queue longer than
+    occupancy_queued_runs, or an old reading, still holds."""
+    if "error" in q:
+        return q
+    read, t = occ.get("queued_run_waits") or {}, parse_iso(occ.get("t"))
+    since = (now() - t).total_seconds() / 60 if t else 0.0  # a reused reading: the jobs waiting then have waited longer
+    if since > 30:
+        read = {}
+    waits = []
+    for r in runs:
+        age = (now() - s).total_seconds() / 60 if (s := run_queued_since(r)) else None
+        if r.get("light") or age is None or age >= STALE_QUEUED_H * 60:
+            continue
+        got = read.get(str(r.get("id")))
+        waits.append(age if got is None else float(got) + since if float(got) > 0 else 0.0)
+    waits.sort()
+    return {**q, "median_wait_min": round(waits[len(waits) // 2], 1) if waits else 0.0,
+            "run_age_min": q.get("median_wait_min")}
 
 
 def ci_mode(state: dict, q: dict, adm: dict | None = None) -> tuple[str, str]:
@@ -6961,7 +6992,9 @@ def retire_ci_pressure(state: dict) -> list[str]:
 # were set 2026-10-14; by 10-20 jobs ran 4.9 -> 3.1 min on the same 20-job pool, so "20 queued" meant half the wait, and
 # busy hours tripled while runner-hours stayed flat (#34). A learned per-workflow cost tracks such changes by itself.
 # Logged next to busy/calm, deciding nothing yet; the admission controller (#38 step 2) reads these numbers.
-CI_PROFILE_DEFAULT = {"every_h": 1, "sample_runs": 12, "alpha": 0.3, "pool": 20, "wait_window_h": 2,
+# `pool` is GitHub's concurrent-job limit for the account (`churn config ci.pool N`). It went from 20 to 40 on 2026-11-22 and
+# this stayed at 20 for a month: 366 of 404 no-room holds in the week to 2026-12-22 had room on 40.
+CI_PROFILE_DEFAULT = {"every_h": 1, "sample_runs": 12, "alpha": 0.3, "pool": 40, "wait_window_h": 2,
                       "default_runner_min": 5.0}
 
 
@@ -7300,7 +7333,9 @@ def ci_occupancy(state: dict, in_progress: list[dict] | None, gh=None, queued: l
     2026-10-31: GitHub keeps a run `queued` while some of its jobs run and others wait for a runner, for minutes, so
     reading in-progress runs alone saw 14.75 jobs on average while 19.25 ran. The oldest occupancy_queued_runs of `queued`
     (those far enough along to hold runners) are read as well: their running jobs count in jobs_running and in
-    jobs_running_in_queued_runs, and their waiting jobs stay out of jobs_queued so the admission inputs don't move."""
+    jobs_running_in_queued_runs, and their waiting jobs stay out of jobs_queued. Those jobs' median wait so far goes in
+    queued_run_waits {run id: minutes, 0 when no job waits}, for real_queue_wait. Runs queued over STALE_QUEUED_H are
+    not read: no runner will take them, and four of them used up reads of the oldest runs for weeks."""
     n = int(ci_admission_cfg(state)["occupancy_runs"])
     runs = sorted((r for r in in_progress or [] if r.get("id")), key=lambda r: str(r.get("created_at") or ""),
                   reverse=True)
@@ -7317,15 +7352,21 @@ def ci_occupancy(state: dict, in_progress: list[dict] | None, gh=None, queued: l
             elif j.get("status") in ("queued", "waiting", "pending") and (c := parse_iso(j.get("created_at"))):
                 ages.append(round(max(0.0, (now() - c).total_seconds() / 60), 1))
     ages.sort()
-    held = 0
-    oldest = sorted((r for r in queued or [] if r.get("id")), key=lambda r: str(r.get("created_at") or ""))
+    held, run_waits = 0, {}
+    fresh = now() - dt.timedelta(hours=STALE_QUEUED_H)
+    oldest = sorted((r for r in queued or [] if r.get("id") and (t := run_queued_since(r)) and t > fresh),
+                    key=run_queued_since)
     for r in oldest[:int(ci_admission_cfg(state)["occupancy_queued_runs"])]:
         try:
             jobs = (gh or gh_json)(f"repos/{REPO}/actions/runs/{r['id']}/jobs?per_page=100&filter=latest").get("jobs", [])
         except RuntimeError:
             continue
         held += sum(j.get("status") == "in_progress" for j in jobs)
-    return {"jobs_running": running + held, "jobs_running_in_queued_runs": held,
+        if jobs:  # none listed yet: nothing known, the run keeps its age
+            w = sorted(max(0.0, (now() - c).total_seconds() / 60) for j in jobs if j.get("status") == "queued"
+                       and (c := parse_iso(j.get("created_at"))))
+            run_waits[str(r["id"])] = round(w[len(w) // 2], 1) if w else 0.0
+    return {"jobs_running": running + held, "jobs_running_in_queued_runs": held, "queued_run_waits": run_waits,
             "jobs_queued": len(ages), "runs_read": len(jobs_by_run),
             **({"runs_unread": len(runs) - n} if len(runs) > n else {}),
             "queued_job_age_p50": ages[len(ages) // 2] if ages else None, "queued_job_age_max": ages[-1] if ages else None,
@@ -7538,7 +7579,7 @@ def log_ci_snapshot(state: dict, q: dict, path: Path | None = None) -> None:
     row = {"t": iso(now()), "host": HOST_ID, **{k: v for k, v in q.items() if k not in ("t", "by_workflow")},
            **{k: v for k, v in (state.get("ci_backlog") or {}).items() if k != "t"},
            **{k: v for k, v in (state.get("ci_admission") or {}).items() if k != "t"},
-           **{k: v for k, v in (state.get("ci_occupancy") or {}).items() if k != "t"},
+           **{k: v for k, v in (state.get("ci_occupancy") or {}).items() if k not in ("t", "queued_run_waits")},
            "mode": state.get("ci_mode", "calm"), "mode_since": state.get("ci_mode_since"),
            "running": len(live), "running_backfill": sum(r.get("lane") == "backfill" for r in live),
            "queue_len": len(state.get("queue", []))}
@@ -10766,7 +10807,7 @@ def live_settings(state: dict) -> str:
         ("filler_hours_max", FILLER_HOURS_MAX), ("prereq_max", PREREQ_MAX), ("wait_max_h", WAIT_MAX_H),
         ("focus_wait_max_min", FOCUS_WAIT_MAX_MIN), ("flake_hours", FLAKE_HOURS),
         ("experiment.budget_usd", exp["budget_usd"]), ("experiment.per_30d", exp["per_30d"]),
-        ("ci.backfill_idle_ticks", ci.get("backfill_idle_ticks")),
+        ("ci.pool", ci_profile_cfg(state)["pool"]), ("ci.backfill_idle_ticks", ci.get("backfill_idle_ticks")),
         ("auto_rebless", "on" if AUTO_REBLESS else "off"), ("auto_rebless_wait_h", AUTO_REBLESS_WAIT_H),
         ("rebless_batch_min", REBLESS_BATCH_MIN),
     ]
@@ -11683,11 +11724,12 @@ def cmd_tick(a) -> int:
                                                       if os.path.basename(str(r.get("path", ""))) not in set(ign)]
             prev_occ = state.get("ci_occupancy") or {}
             if ((t_occ := parse_iso(prev_occ.get("t"))) and now() - t_occ < dt.timedelta(minutes=9)) or QUOTA_MODE != "ok":
-                occ = {k: v for k, v in prev_occ.items() if k != "t"}  # #64: poll-nudged gates reuse it (~12 calls each)
+                occ = dict(prev_occ)  # #64: poll-nudged gates reuse it (~12 calls each); its `t` dates the waits
                 occ_fresh = False
             else:
                 occ = ci_occupancy(state, inprog_all, queued=queued_runs) if inprog_all is not None else {}
                 occ_fresh = True
+            cq = real_queue_wait(cq, queued_runs, occ)
             want = [*collections.Counter(cq.get("by_workflow") or {}).elements(),
                     *(os.path.basename(str(r.get("path", ""))) for r in inprog or [])]
             for note in heal_ci_profile(state):
@@ -13287,6 +13329,7 @@ CONFIG_KEYS = {
     "block_start": (("usage", "block_start"), _parse_time),
     **{f"rate.{k}": (("usage", "rate", k), int if isinstance(d, int) else float) for k, d in RATE_DEFAULT.items()},
     **{f"ci.{k}": (("ci_admission_cfg", k), int if isinstance(d, int) else float) for k, d in CI_ADMISSION_DEFAULT.items()},
+    "ci.pool": (("ci_profile_cfg", "pool"), int),
 }
 
 
@@ -13441,7 +13484,8 @@ def cmd_config(a) -> int:
             v = state
             for p in path:
                 v = v.get(p) if isinstance(v, dict) else None
-            dflt = RATE_DEFAULT.get(k[5:]) if k.startswith("rate.") else CI_ADMISSION_DEFAULT.get(k[3:]) \
+            dflt = RATE_DEFAULT.get(k[5:]) if k.startswith("rate.") else CI_PROFILE_DEFAULT["pool"] if k == "ci.pool" \
+                else CI_ADMISSION_DEFAULT.get(k[3:]) \
                 if k.startswith("ci.") else {"max_workers": DEFAULT_MAX_WORKERS, "max_opus": DEFAULT_MAX_OPUS, "pace": "ledger",
                                                                                           "core_reserve": CORE_RESERVE}.get(k)
             print(f"{k} = {v if v is not None else dflt}" + (" (default)" if v is None else ""))
@@ -13461,6 +13505,8 @@ def cmd_config(a) -> int:
         raise SystemExit(f"{a.key} must be 0..{WORKER_CAP_LIMIT}")
     if a.key in ("rate.headroom", "rate.surplus_share") and not 0 < val <= 1:
         raise SystemExit(f"{a.key} must be in (0, 1]")
+    if a.key == "ci.pool" and val < 1:
+        raise SystemExit("ci.pool must be at least 1")
     with edit_state() as state:
         holder = state
         for p in path[:-1]:
