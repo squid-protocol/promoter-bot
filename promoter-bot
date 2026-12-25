@@ -5088,6 +5088,23 @@ def settle_closed(state: dict, snap: dict) -> list[str]:
     return notes
 
 
+def drop_repeat_comment(issue: int, posted: str) -> bool:
+    """Every host that watches a PR settles it, so one merged slice was noted twice on its issue (#10822: seconds to
+    minutes apart). Checked after posting, which a look beforehand would race: the comment just posted is deleted when
+    an earlier one opens the same way. True = deleted."""
+    try:
+        mine = json.loads(posted)
+        head = mine["body"].split(' "', 1)[0]  # "#<pr> merged: a partial slice of [c:<key>]"
+        at = dt.datetime.fromisoformat(mine["created_at"].replace("Z", "+00:00"))
+        since = (at - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        seen = gh_json(f"repos/{REPO}/issues/{issue}/comments?per_page=100&since={since}")
+        if not any(c["id"] < mine["id"] and c["body"].startswith(head) for c in seen):
+            return False
+        return not run(["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{mine['id']}"]).returncode
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return False  # the extra comment stays
+
+
 def settle_check(state: dict, issue: int, pr: int, status: str, key: str, left_text: str = "",
                  also_done: set[str] | frozenset = frozenset()) -> str | None:
     """A merged PR that reported `Checklist: done|partial [c:key]`: tick the line (done) or say on the issue what the
@@ -5113,8 +5130,9 @@ def settle_check(state: dict, issue: int, pr: int, status: str, key: str, left_t
         line = next(c["text"] for c in checklist(body) if c["key"] == key)
         msg = (f"#{pr} merged: a partial slice of [c:{key}] \"{line[:200]}\""
                + (f"; left: {left_text}" if left_text else "") + " (promoter-bot)")
-        if not run(["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{issue}/comments", "-f", f"body={msg}"]).returncode:
-            note += ", commented"
+        posted = run(["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{issue}/comments", "-f", f"body={msg}"])
+        if not posted.returncode:
+            note += ", already commented" if drop_repeat_comment(issue, posted.stdout) else ", commented"
     # promoter-bot #108: #7958 reported 4 lines done; settling the first queued the second, which the same PR ticks
     # next. The PR's other `done` keys are settled here too, so they are neither "left" nor the next line.
     left = [c for c in checklist(body) if not c["done"] and c["key"] not in also_done]

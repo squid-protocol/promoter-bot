@@ -7717,3 +7717,17 @@ def test_the_rebless_run_never_pushes_when_anything_is_off(churn, tmp_path, monk
     assert _git(origin, "rev-parse", "churn/7-x") == head and list(wts.iterdir()) == []  # PR branch untouched
     if why == "hand":
         assert "code.py" in res["detail"]
+
+
+def test_a_partial_slice_another_host_already_noted_is_deleted(churn, monkeypatch):
+    mine = {"id": 20, "created_at": "2026-12-25T13:47:00Z", "body": '#9 merged: a partial slice of [c:ab] "x" (promoter-bot)'}
+    calls = []
+    monkeypatch.setattr(churn, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    for earlier, dropped in (([], False), ([{"id": 10, "body": mine["body"]}], True),
+                             ([{"id": 10, "body": "#8 merged: a partial slice of [c:ab]"}], False),
+                             ([{"id": 30, "body": mine["body"]}], False)):  # the later one is the other host's to drop
+        calls.clear()
+        monkeypatch.setattr(churn, "gh_json", lambda path, e=earlier: [*e, mine])
+        assert churn.drop_repeat_comment(4, json.dumps(mine)) is dropped
+        assert [c[-1] for c in calls] == ([f"repos/{churn.REPO}/issues/comments/20"] if dropped else [])
+    assert churn.drop_repeat_comment(4, "{}") is False
