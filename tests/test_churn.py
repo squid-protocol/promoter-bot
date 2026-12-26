@@ -7587,6 +7587,40 @@ def test_anything_but_golden_masters_alone_keeps_todays_worker(churn, files):
     assert out and not out[0].startswith("rebless:") and st["queue"] and "due" not in st.get("auto_rebless", {})
 
 
+@pytest.mark.parametrize("kinds", [[], ["dirty"], ["infra", "main"]])
+def test_the_needs_fix_label_a_conflict_brings_itself_does_not_keep_a_pr_out_of_the_lane(churn, kinds):
+    st = rb_state()
+    snap = rb_pr(labels=["shepherd:merge", "shepherd:needs-fix"])
+    assert churn.queue_pr_fixes(st, snap, triage=lambda n: kinds, conflicts=lambda n: GM) == ["rebless:#9360"]
+    assert st["queue"] == [] and "9360" in st["auto_rebless"]["due"]
+
+
+@pytest.mark.parametrize("kinds", [None, ["real"], ["dirty", "real"]])
+def test_a_conflict_with_a_real_or_unreadable_red_still_goes_to_a_worker(churn, kinds):
+    st = rb_state()
+    out = churn.queue_pr_fixes(st, rb_pr(labels=["shepherd:needs-fix"]), triage=lambda n: kinds, conflicts=lambda n: GM)
+    assert out == ["#9360"] and "due" not in st.get("auto_rebless", {})
+    assert "conflicts with main + shepherd:needs-fix" in st["queue"][0]["task"]
+
+
+def test_a_sent_back_conflict_still_goes_to_a_worker(churn):
+    st = rb_state(prs=[{"pr": 9360, "issue": 9300, "verdict": "send-back", "reviewed_head": "h1"}])
+    out = churn.queue_pr_fixes(st, rb_pr(labels=["shepherd:needs-fix"]), triage=lambda n: [], conflicts=lambda n: GM)
+    assert out == ["#9360"] and "due" not in st.get("auto_rebless", {})
+
+
+def test_liveness_leaves_a_conflict_the_gate_will_handle_alone(churn, monkeypatch):
+    monkeypatch.setattr(churn, "ci_in_flight", lambda head: False)
+    snap = rb_pr(labels=["shepherd:merge", "shepherd:needs-fix"])
+    base = {"prs": [{"pr": 9360, "issue": 9300, "verdict": "merge", "reviewed_head": "h1"}]}
+    assert "orphan PR #9360" in churn.orphans(rb_state(**base), snap, [])
+    due = {"due": {"9360": {"head": "h1"}}}
+    assert churn.orphans(rb_state(**base, auto_rebless=due), snap, []) == {}  # the lane has it
+    assert "orphan PR #9360" in churn.orphans(rb_state(**base, auto_rebless={"due": {"9360": {"head": "h0"}}}), snap, [])
+    st = rb_state(**base, reports_pending=[{"issue": 9300}])  # a run on its issue is settling: the gate looks again
+    assert "orphan PR #9360" not in churn.orphans(st, snap, [])
+
+
 def test_a_red_pr_or_a_switched_off_lane_never_takes_the_mechanical_path(churn, monkeypatch):
     st = rb_state()
     out = churn.queue_pr_fixes(st, rb_pr(labels=["shepherd:needs-fix"]), triage=lambda n: ["real"], conflicts=lambda n: GM)
