@@ -5192,6 +5192,19 @@ def ci_in_flight(head: str) -> bool:
     return _CI_IN_FLIGHT[head]
 
 
+def gate_has_next_step(state: dict, n: str, v: dict) -> bool:
+    """queue_pr_fixes will act on PR n by itself: the mechanical re-bless has it (due or running), or it conflicts / is
+    red and the gate waits for a run on it to settle. 2026-12-26: liveness called both orphans, the model tick queued a
+    worker, and the queue item then kept the PR out of the token-free lane (#10863, #11631)."""
+    if auto_rebless_holds_pr(state, n, v):
+        return True
+    if v.get("mergeable_state") != "dirty" and "shepherd:needs-fix" not in v.get("labels", []):
+        return False
+    m = re.match(r"churn/(\d+)-", v.get("branch", ""))
+    issue = next((p.get("issue") for p in state.get("prs", []) if isinstance(p, dict) and pr_num(p) == int(n)), None)
+    return recently_settling(state, n, v, issue or (int(m.group(1)) if m else int(n)))
+
+
 def orphans(state: dict, snap: dict, live: list[dict]) -> dict[str, str]:
     """Liveness invariant (2026-10-16 audit): every open thing churn tracks has a next step scheduled or a recorded wake
     condition. {key: why} for the ones that have neither: a watched open PR nobody will move, a queue item blocked
@@ -5207,8 +5220,9 @@ def orphans(state: dict, snap: dict, live: list[dict]) -> dict[str, str]:
         labels = set(v.get("labels", []))
         mergeable = "shepherd:needs-fix" not in labels and v.get("mergeable_state") != "dirty"
         if (pr_in_hand(n, v, live) or verdict == "hold" or (verdict == "merge" and mergeable)
-                or flaked(state, n, v) or clean_at_head(state, n, v) or ci_in_flight(v["head"])):
-            continue  # a worker has it / the owner / CI + the shepherd / a rerun / nothing failing / CI still running
+                or flaked(state, n, v) or clean_at_head(state, n, v) or gate_has_next_step(state, n, v)
+                or ci_in_flight(v["head"])):
+            continue  # a worker has it / the owner / CI + the shepherd / a rerun / nothing failing / the gate / CI running
         out[f"orphan PR #{n}"] = (f"PR #{n} at {v['head']} has no next step (verdict {verdict or 'none'} at this head, "
                                   f"labels {sorted(labels) or 'none'}, {v.get('mergeable_state')})")
     watched = {pr_num(p) for p in state.get("prs", [])}
@@ -10154,6 +10168,14 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
                 if (mark_ready or pr_ready)(int(n)):
                     added.append(f"ready:#{n} (a draft's red is stale: CI runs once it is ready)")
             continue  # ready or not, a draft's old red is no worker's job
+        if why == ["conflicts with main", "shepherd:needs-fix"]:
+            # 2026-12-26: the shepherd labels EVERY conflicting PR needs-fix (shepherd_gh.py: a dirty tree is a "need"),
+            # so the token-free paths below only ran when the gate looked before the label landed: 3 mechanical re-blesses
+            # in 17 days. With no real red at this head the label is the conflict itself. An unreadable triage or a real
+            # red keeps the worker.
+            kinds = (triage or ci_triage)(int(n))
+            if kinds is not None and not [k for k in kinds if k not in NOISE and k != "dirty"]:
+                why = ["conflicts with main"]
         if why == ["conflicts with main"] and entry is not None and entry.get("update_tried") != v.get("head"):
             # #20: a branch that only needs main merged is GitHub's job, not a model's; a real conflict fails (422)
             entry["update_tried"] = v.get("head")
