@@ -10170,7 +10170,7 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
             continue  # ready or not, a draft's old red is no worker's job
         if why == ["conflicts with main", "shepherd:needs-fix"]:
             # 2026-12-26: the shepherd labels EVERY conflicting PR needs-fix (shepherd_gh.py: a dirty tree is a "need"),
-            # so the token-free paths below only ran when the gate looked before the label landed: 3 mechanical re-blesses
+            # so the token-free paths below only ran when the gate looked before the label landed: 3 mechanical tries (1 pushed)
             # in 17 days. With no real red at this head the label is the conflict itself. An unreadable triage or a real
             # red keeps the worker.
             kinds = (triage or ci_triage)(int(n))
