@@ -151,3 +151,11 @@ def test_a_continuation_is_not_held_behind_its_own_sessions_pr(churn, monkeypatc
     out = churn.hold_sibling_slices(st, {"7": {"state": "open", "head": "h"}})
     assert len(out) == 1 and "after_prs" not in st["queue"][0] and st["queue"][1]["after_prs"] == [7]
     assert not churn._foldable(st["queue"][0])
+
+
+def test_the_continuation_brief_tells_the_worker_to_re_read_the_counts_in_the_slice_text(churn):
+    """2026-12-27: a continuation carried 'COACTUPC: 21 unaccounted' from the previous PR; the ledgers already read 0."""
+    m = {"issue": 5092, "pr": 5204, "continue_depth": 0, "continue": {"mode": "now", "task": "COACTUPC: 21 unaccounted"}}
+    brief = churn.continue_brief(m, {})
+    assert "Next slice: COACTUPC: 21 unaccounted" in brief
+    assert "can be stale" in brief and "Re-read the current figures" in brief

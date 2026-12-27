@@ -10713,6 +10713,10 @@ def continue_brief(m: dict, x: dict) -> str:
             f"#{m['issue']}. Your PR #{m['pr']} " + ("has merged." if c.get("mode") == "after-merge" else
             "passed its pre-review check and waits for review: leave it alone (fixes for it come as their own run).")
             + f"\n\nNext slice: {c.get('task') or x.get('task')}\n\n"
+            f"0. Counts in the slice text above (unaccounted survivors, gaps left, L-levels) are the previous run's snapshot "
+            f"and can be stale: other sessions and merges move them. Re-read the current figures from their source (published "
+            f"ledgers, the evidence report, the issue's Current state) before choosing work, and drop any item already done "
+            f"(2026-12-27: a slice named COACTUPC at 21 unaccounted that was already at 0).\n"
             f"1. In this same worktree, make sure it is clean, then start a NEW branch off current main: `git fetch -q origin`, "
             f"then `git switch -c {branch} origin/main`. Never commit this slice to the old branch.\n"
             f"2. Do the slice under the same rules as before (class sweep, gates, ONE new draft PR, `Part of #{m['issue']}`, "
