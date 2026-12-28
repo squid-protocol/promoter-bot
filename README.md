@@ -166,6 +166,10 @@ turns it off). When an open PR conflicts with main ONLY in golden masters (`test
 scratch worktree, take main's golden masters, re-bless both legs with `crucible_check.py --update --yes` under
 `golden-lock.sh`, run `pr_gates --fast`, and push an ordinary merge commit (never forced).
 
+- **A conflict's own label does not count as a red.** The shepherd marks every conflicting PR `shepherd:needs-fix`. The
+  gate triages such a PR first: with no real red at its head it takes the conflict paths (update-branch, JSON merge, this
+  lane); a real red, a send-back or an unreadable triage goes to a worker. Liveness leaves a PR alone while this lane has
+  it or a run on it is settling, so no model tick queues a worker in between.
 - **One try per head.** A failed bless, red gates, a refused push, any other conflicting file, a run that dies, or a PR
   waiting past `auto_rebless_wait_h` (6) goes to today's worker, whose brief says what the gate's try hit. A PR pushed
   4 times in 24 h is looping and goes to a worker too. A PR in an open rebless batch is the batch's.
