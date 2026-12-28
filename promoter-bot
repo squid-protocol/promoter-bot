@@ -11150,6 +11150,10 @@ def next_check(i: dict, state: dict, exclude: set[str] | frozenset = frozenset()
     """The first unticked line nobody holds. `exclude`: keys settled elsewhere (the same merged PR's other `done`
     lines). A line whose named owner issue is closed is skipped and, when `stale` is given, appended to it."""
     taken = claimed_checks(state, i["number"]) | set(exclude)
+    if multi_host(i):  # another host's live lease names the lines it holds
+        if (theirs := foreign_lines(int(i["number"]))) is None:
+            return None  # unreadable: take no line rather than risk a duplicate
+        taken |= set(theirs)
     for c in checklist(i.get("body")):
         if c["done"] or c["key"] in taken:
             continue
@@ -11434,6 +11438,15 @@ def cmd_goal(a) -> int:
 CLAIMS_DEFAULT = {"enabled": True, "ttl_h": 6, "refresh_h": 2, "expire_checks": 10, "per_tick": 10}
 CLAIM_PREFIX = "claim:"
 CLAIM_MARK = "<!-- promoter-bot claim host={} -->"
+# Owner 2026-12-28: an issue carrying this label may be worked by several hosts at once (a long checklist anchor such
+# as the call-graph priority list, #11127). Another host's claim label no longer keeps this host off it; instead each
+# host lists the checklist lines it holds in its lease comment, and next_check skips lines another host's live lease
+# lists. The label lives on the issue, so every host reads the same setting.
+MULTI_HOST_LABEL = "multi-host"
+HOLDS_PREFIX = "Holds checklist lines:"
+CLAIM_MARK_RE = re.compile(r"<!-- promoter-bot claim host=(\S+) -->")
+_FOREIGN_LINES: dict[int, tuple[float, dict[str, str] | None]] = {}
+FOREIGN_LINES_TTL_S = 300
 
 
 def claims_cfg(state: dict) -> dict:
@@ -11449,10 +11462,18 @@ def claim_exempt(state: dict, issue) -> bool:
     return not issue or int(issue) in (retro_cfg(state).get("issue"), conflict_cfg(state).get("issue"))
 
 
+def multi_host(i: dict | None) -> bool:
+    """Whether issue `i` (a gh issue dict) carries MULTI_HOST_LABEL: several hosts may work it at once."""
+    return MULTI_HOST_LABEL in {str(lab.get("name", "")) for lab in (i or {}).get("labels") or []}
+
+
 def foreign_claim(i: dict) -> str | None:
-    """Who else holds issue `i` (a gh issue dict with labels + assignees): a person or another host; None if free."""
+    """Who else holds issue `i` (a gh issue dict with labels + assignees): a person or another host; None if free.
+    On a multi-host issue only a person counts: other hosts' claims share it line by line (foreign_lines)."""
     if who := [str(x.get("login", "")) for x in i.get("assignees") or []]:
         return "assigned to " + ", ".join(who)
+    if multi_host(i):
+        return None
     hosts = [n[len(CLAIM_PREFIX):] for n in (str(lab.get("name", "")) for lab in i.get("labels") or [])
              if n.startswith(CLAIM_PREFIX) and n != claim_label()]
     return f"claimed by {', '.join(hosts)}" if hosts else None
@@ -11479,10 +11500,42 @@ def gh_uncomment(cid: int) -> None:
     run(["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{cid}"])  # already gone: fine
 
 
-def claim_body(state: dict) -> str:
-    return (CLAIM_MARK.format(HOST_ID) + f"\nClaimed by promoter-bot host `{HOST_ID}`, lease renewed {iso(now())}. "
+def claim_body(state: dict, lines: list[str] | None = None) -> str:
+    """The lease comment. `lines`: on a multi-host issue, the checklist keys this host holds (other hosts skip them)."""
+    body = (CLAIM_MARK.format(HOST_ID) + f"\nClaimed by promoter-bot host `{HOST_ID}`, lease renewed {iso(now())}. "
             f"It lapses after {claims_cfg(state)['ttl_h']} h without a renewal. To take it back, assign someone or "
             f"remove the `{claim_label()}` label.")
+    if lines is not None:
+        body += (f"\nShared issue (`{MULTI_HOST_LABEL}`). {HOLDS_PREFIX} "
+                 + (" ".join(f"[c:{k}]" for k in lines) or "none"))
+    return body
+
+
+def foreign_lines(n: int, fresh: bool = False) -> dict[str, str] | None:
+    """Checklist key -> host, for the lines other hosts' live lease comments on #n say they hold. A lease older than
+    claims.ttl_h holds nothing. None when the comments cannot be read (the caller then takes no line). Cached for
+    FOREIGN_LINES_TTL_S unless `fresh`."""
+    hit = _FOREIGN_LINES.get(n)
+    if hit and not fresh and time.time() - hit[0] < FOREIGN_LINES_TTL_S:
+        return hit[1]
+    ttl = dt.timedelta(hours=float(claims_cfg(load_state())["ttl_h"]))
+    try:
+        comments = gh_pages(f"repos/{REPO}/issues/{n}/comments")
+    except (RuntimeError, ValueError, OSError):
+        _FOREIGN_LINES[n] = (time.time(), None)
+        return None
+    out: dict[str, str] = {}
+    for c in comments:
+        body = str(c.get("body", ""))
+        m = CLAIM_MARK_RE.match(body)
+        if not m or m.group(1) == HOST_ID or HOLDS_PREFIX not in body:
+            continue
+        if (t := parse_iso(c.get("updated_at"))) and now() - t >= ttl:
+            continue
+        for k in CHECK_KEY_RE.findall(body.split(HOLDS_PREFIX, 1)[1]):
+            out.setdefault(k, m.group(1))
+    _FOREIGN_LINES[n] = (time.time(), out)
+    return out
 
 
 def claim_comments(n: int, host: str) -> list[dict]:
@@ -11555,13 +11608,19 @@ def claim(state: dict, n: int, dry_run: bool = False) -> tuple[bool, str, dict |
     if dry_run:
         return True, "would claim", None
     gh_label(n, add=claim_label())
-    labels = [str(lab.get("name", "")) for lab in gh_json(f"repos/{REPO}/issues/{n}").get("labels") or []]
-    rivals = [x for x in labels if x.startswith(CLAIM_PREFIX)]
-    if len(rivals) > 1 and (win := claim_winner(n, rivals)) and win != HOST_ID:
-        gh_label(n, remove=claim_label())
-        return False, f"lost the claim race to {win}", None
+    shared = multi_host(i)
+    if not shared:
+        labels = [str(lab.get("name", "")) for lab in gh_json(f"repos/{REPO}/issues/{n}").get("labels") or []]
+        rivals = [x for x in labels if x.startswith(CLAIM_PREFIX)]
+        if len(rivals) > 1 and (win := claim_winner(n, rivals)) and win != HOST_ID:
+            gh_label(n, remove=claim_label())
+            return False, f"lost the claim race to {win}", None
     mine = claim_comments(n, HOST_ID)
-    return True, "claimed", {"comment": gh_comment(n, claim_body(state), mine[0]["id"] if mine else None), "t": iso(now())}
+    lines = sorted(claimed_checks(state, n)) if shared else None
+    lease = {"comment": gh_comment(n, claim_body(state, lines), mine[0]["id"] if mine else None), "t": iso(now())}
+    if shared:
+        lease.update(multi=True, lines=lines)
+    return True, "claimed" + (" (shared)" if shared else ""), lease
 
 
 def release(n: int, lease: dict | None = None) -> None:
@@ -11578,6 +11637,15 @@ def wanted_claims(state: dict) -> set[int]:
            if isinstance(x, dict)}
     out |= {p.get("issue") for p in state.get("prs", []) if isinstance(p, dict)}
     return {int(n) for n in out if n and not claim_exempt(state, n)}
+
+
+def multi_host_issues() -> set[int] | None:
+    """Open issues labelled MULTI_HOST_LABEL (one gh call); None when GitHub cannot be read."""
+    r = run(["gh", "issue", "list", "--repo", REPO, "--state", "open", "--label", MULTI_HOST_LABEL, "--limit", "200",
+             "--json", "number"], timeout=120)
+    if r.returncode:
+        return None
+    return {int(i["number"]) for i in json.loads(r.stdout)}
 
 
 def claimed_here() -> set[int]:
@@ -11619,9 +11687,18 @@ def sync_claims(dry_run: bool = False) -> list[str]:
             lost[n] = why
             if why != "closed" and n in running:
                 notes.append(f"CLAIM #{n}: {why}, but a worker of ours is on it -- owner: settle who keeps it")
+    shared = multi_host_issues() if held else None  # a label added after the claim: the lease becomes shared
+    flagged = {}
+    for k, lease in held.items():
+        if shared is not None and bool(lease.get("multi")) != (int(k) in shared):
+            lease = flagged[k] = {**{x: v for x, v in lease.items() if x not in ("multi", "lines")},
+                                  **({"multi": True, "lines": []} if int(k) in shared else {})}
+            held[k] = lease
     for k, lease in held.items():
         if int(k) in want and not fresh(lease.get("t")) and not dry_run:
-            renewed[k] = {"comment": gh_comment(int(k), claim_body(st), lease.get("comment")), "t": iso(now())}
+            lines = sorted(claimed_checks(st, int(k))) if lease.get("multi") else None
+            renewed[k] = {"comment": gh_comment(int(k), claim_body(st, lines), lease.get("comment")), "t": iso(now()),
+                          **({"multi": True, "lines": lines} if lease.get("multi") else {})}
     released = sorted(have - want)
     for n in released:
         if not dry_run:
@@ -11634,6 +11711,7 @@ def sync_claims(dry_run: bool = False) -> list[str]:
         h = c.setdefault("held", {})
         for k in gone + [str(n) for n in released]:
             h.pop(k, None)
+        h.update({k: v for k, v in flagged.items() if k in h})
         h.update(got)
         h.update(renewed)
         c["skip"] = {k: t for k, t in (c.get("skip") or {}).items() if fresh(t)} | {str(n): iso(now()) for n in lost}
@@ -11646,6 +11724,46 @@ def sync_claims(dry_run: bool = False) -> list[str]:
                 notify(f"focus-claimed-{n}", "focus issue held elsewhere",
                        f"#{n} is in this host's focus but {why}: this host cannot work it. Release the claim there or "
                        f"change one host's focus.", priority="high", cooldown_h=12)
+    return notes + publish_lines()
+
+
+def publish_lines() -> list[str]:
+    """For each multi-host issue this host holds: rewrite the lease comment when the checklist lines held here changed
+    (other hosts read it in next_check), then settle overlaps a race let through (two hosts queued the same line inside
+    one cache window): the host whose id sorts later drops its QUEUED item for that line; a running one is only
+    reported. Called after sync_claims and after focus_refill. Returns log lines."""
+    st = load_state()
+    if not claims_cfg(st)["enabled"]:
+        return []
+    notes, updates, drop = [], {}, {}
+    for k, lease in ((st.get("claims") or {}).get("held") or {}).items():
+        if not lease.get("multi"):
+            continue
+        n = int(k)
+        lines = sorted(claimed_checks(st, n))
+        if lines != sorted(lease.get("lines") or []):
+            updates[k] = {**lease, "lines": lines, "t": iso(now()),
+                          "comment": gh_comment(n, claim_body(st, lines), lease.get("comment"))}
+        if not lines or (theirs := foreign_lines(n, fresh=True)) is None:
+            continue
+        for key in lines:
+            if (other := theirs.get(key)) and HOST_ID > other:
+                drop.setdefault(n, set()).add(key)
+            elif other:
+                notes.append(f"CLAIM #{n} [c:{key}]: {other} holds it too; {other} drops its copy")
+    if not (updates or drop):
+        return notes
+    with edit_state() as cur:
+        cur.setdefault("claims", {}).setdefault("held", {}).update(updates)
+        for n, keys in drop.items():
+            def holds(x):
+                return x.get("issue") == n and keys & set(CHECK_KEY_RE.findall(str(x.get("task", ""))))
+            before = len(cur.get("queue", []))
+            cur["queue"] = [x for x in cur.get("queue", []) if not holds(x)]
+            if len(cur["queue"]) < before:
+                notes.append(f"dropped #{n} {' '.join(f'[c:{k}]' for k in sorted(keys))} from the queue: another host holds it")
+            if any(holds(x) for x in cur.get("running", [])):
+                notes.append(f"CLAIM #{n}: a worker here runs a line another host holds too -- owner: settle who keeps it")
     return notes
 
 
@@ -12001,6 +12119,9 @@ def cmd_tick(a) -> int:
                 with contextlib.suppress(Exception):  # a refill bug must never stop the gate
                     for line in focus_refill(state):
                         log(line)
+                with contextlib.suppress(Exception):  # shared issues: claim and tell the other hosts the new lines now
+                    for line in sync_claims():
+                        log(line, quiet=not line.startswith(("CLAIM", "dropped")))
                 state = load_state()
                 with contextlib.suppress(Exception):  # 2026-11-10: an open window with nothing in it fills itself
                     for line in filler_refill(state, snap):

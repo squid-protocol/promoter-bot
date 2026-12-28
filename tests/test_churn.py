@@ -4160,6 +4160,8 @@ class FakeGH:
         monkeypatch.setattr(churn, "gh_uncomment", self.gh_uncomment)
         monkeypatch.setattr(churn, "claimed_here", lambda: {n for n, i in self.issues.items() if i["state"] == "open"
                                                            and churn.claim_label() in self.labels(n)})
+        monkeypatch.setattr(churn, "multi_host_issues", lambda: {n for n, i in self.issues.items() if i["state"] == "open"
+                                                                and churn.MULTI_HOST_LABEL in self.labels(n)})
 
     def issue(self, n, labels=(), assignees=(), state="open"):
         self.issues[n] = {"number": n, "state": state, "labels": [{"name": x} for x in labels],
@@ -4302,6 +4304,89 @@ def test_expire_claims_takes_off_only_leases_past_the_ttl(churn, gh, monkeypatch
     assert churn.expire_claims(churn.load_state(), issues) == ["expired claim:old on #40 (not renewed for 7 h)"]
     assert gh.labels(40) == [] and gh.labels(41) == ["claim:live"]
     assert churn.foreign_claim(issues[0]) is None and churn.foreign_claim(issues[1]) == "claimed by live"
+
+
+def _lease(host, keys, t="2026-10-18T12:00:00Z"):
+    return {"body": f"<!-- promoter-bot claim host={host} -->\nClaimed.\nShared issue (`multi-host`). "
+                    f"Holds checklist lines: " + " ".join(f"[c:{k}]" for k in keys), "updated_at": t}
+
+
+def _two_lines(churn):
+    body = "- [ ] first gap\n- [ ] second gap\n- [ ] third gap\n"
+    return body, [c["key"] for c in churn.checklist(body)]
+
+
+def test_multi_host_issue_is_shared_with_other_hosts_but_not_with_people(churn):
+    assert churn.foreign_claim({"labels": [{"name": "claim:nyx"}, {"name": "multi-host"}]}) is None
+    assert churn.foreign_claim({"labels": [{"name": "multi-host"}], "assignees": [{"login": "ann"}]}) == "assigned to ann"
+
+
+def test_claim_of_a_multi_host_issue_another_host_holds_keeps_both_and_lists_lines(churn, gh, monkeypatch):
+    monkeypatch.setattr(churn, "now", lambda: dt.datetime(2026, 10, 18, 13, 0, tzinfo=dt.timezone.utc))
+    body, keys = _two_lines(churn)
+    gh.issue(60, labels=["claim:nyx", "multi-host"])
+    put(churn, queue=[item(60, task=f"#60 line [c:{keys[1]}]")])
+    ok, why, lease = churn.claim(churn.load_state(), 60)
+    assert (ok, why) == (True, "claimed (shared)") and lease["multi"] and lease["lines"] == [keys[1]]
+    assert set(gh.labels(60)) == {"claim:nyx", "multi-host", churn.claim_label()}  # no race back-off
+    assert f"Holds checklist lines: [c:{keys[1]}]" in gh.comments[60][lease["comment"]]["body"]
+
+
+def test_next_check_skips_lines_another_hosts_live_lease_holds(churn, gh, monkeypatch):
+    monkeypatch.setattr(churn, "now", lambda: dt.datetime(2026, 10, 18, 13, 0, tzinfo=dt.timezone.utc))
+    body, keys = _two_lines(churn)
+    gh.issue(61, labels=["claim:nyx", "multi-host"])
+    gh.comments[61] = {1: {"id": 1, **_lease("nyx", [keys[0]])},
+                       2: {"id": 2, **_lease("old", [keys[1]], t="2026-10-17T00:00:00Z")}}  # past the ttl: holds nothing
+    i = {**gh.issues[61], "body": body}
+    assert churn.next_check(i, churn.load_state())["key"] == keys[1]
+    plain = {"number": 62, "labels": [], "body": body}  # no label: other hosts' leases are never read
+    gh.calls.clear()
+    assert churn.next_check(plain, churn.load_state())["key"] == keys[0] and not gh.calls
+
+
+def test_next_check_takes_no_shared_line_when_the_leases_cannot_be_read(churn, gh, monkeypatch):
+    def down(path):
+        raise RuntimeError("gh down")
+    monkeypatch.setattr(churn, "gh_pages", down)
+    body, _ = _two_lines(churn)
+    assert churn.next_check({"number": 63, "labels": [{"name": "multi-host"}], "body": body}, churn.load_state()) is None
+
+
+def test_publish_lines_updates_the_lease_and_the_later_host_drops_a_raced_line(churn, gh, monkeypatch):
+    monkeypatch.setattr(churn, "now", lambda: dt.datetime(2026, 10, 18, 13, 0, tzinfo=dt.timezone.utc))
+    monkeypatch.setattr(churn, "HOST_ID", "watcher1")
+    body, keys = _two_lines(churn)
+    gh.issue(64, labels=["claim:nyx", "claim:watcher1", "multi-host"])
+    gh.comments[64] = {1: {"id": 1, **_lease("nyx", [keys[0]])},
+                       2: {"id": 2, "body": churn.CLAIM_MARK.format("watcher1"), "updated_at": "2026-10-18T12:00:00Z"}}
+    put(churn, queue=[item(64, task=f"#64 [c:{keys[0]}]"), item(65)],
+        claims={"held": {"64": {"comment": 2, "t": "2026-10-18T12:00Z", "multi": True, "lines": []}}})
+    notes = churn.publish_lines()
+    assert f"dropped #64 [c:{keys[0]}] from the queue: another host holds it" in notes
+    st = churn.load_state()
+    assert [x["issue"] for x in st["queue"]] == [65]
+    assert st["claims"]["held"]["64"]["lines"] == [keys[0]]  # published before the overlap was seen
+    monkeypatch.setattr(churn, "HOST_ID", "melek")  # sorts before nyx: keeps its copy, nyx drops
+    churn._FOREIGN_LINES.clear()
+    gh.comments[64][1] = {"id": 1, **_lease("nyx", [keys[1]])}
+    put(churn, queue=[item(64, task=f"#64 [c:{keys[1]}]")],
+        claims={"held": {"64": {"comment": 3, "t": "2026-10-18T12:00Z", "multi": True, "lines": [keys[1]]}}})
+    assert churn.publish_lines() == [f"CLAIM #64 [c:{keys[1]}]: nyx holds it too; nyx drops its copy"]
+    assert len(churn.load_state()["queue"]) == 1
+
+
+def test_sync_claims_marks_a_lease_shared_once_the_label_goes_on(churn, gh, monkeypatch):
+    monkeypatch.setattr(churn, "now", lambda: dt.datetime(2026, 10, 18, 13, 0, tzinfo=dt.timezone.utc))
+    body, keys = _two_lines(churn)
+    gh.issue(66, labels=[churn.claim_label(), "multi-host"])
+    gh.comments[66] = {7: {"id": 7, "body": churn.CLAIM_MARK.format(churn.HOST_ID), "updated_at": "2026-10-18T12:30:00Z"}}
+    put(churn, queue=[item(66, task=f"#66 [c:{keys[2]}]")],
+        claims={"held": {"66": {"comment": 7, "t": "2026-10-18T12:30Z"}}})
+    churn.sync_claims()
+    lease = churn.load_state()["claims"]["held"]["66"]
+    assert lease["multi"] and lease["lines"] == [keys[2]]
+    assert f"Holds checklist lines: [c:{keys[2]}]" in gh.comments[66][7]["body"]
 
 
 def test_worker_will_not_start_on_an_issue_someone_else_holds(churn, gh, monkeypatch):
