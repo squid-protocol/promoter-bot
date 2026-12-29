@@ -768,6 +768,15 @@ def test_a_red_main_issue_open_two_hours_raises_a_phone_alert(churn):
     assert churn.alert_stale_red_main([], notifier=send) == []
 
 
+def test_a_slow_ci_issue_does_not_ring_the_phone_until_three_days(churn):
+    """gitgalaxy's CI time watch reports a slowdown, not a break; its fix is proved by the next nightly."""
+    def at(hours):
+        return [{"number": 1, "title": "main is red: CI time watch", "created_at": churn.iso(churn.now() - dt.timedelta(hours=hours))}]
+
+    assert churn.alert_stale_red_main(at(30), notifier=lambda *a, **k: True) == []
+    assert churn.alert_stale_red_main(at(80), notifier=lambda *a, **k: True) == ["#1"]
+
+
 def test_a_suppressed_alert_is_not_reported_as_sent(churn):
     old = churn.iso(churn.now() - dt.timedelta(hours=5))
     issues = [{"number": 9906, "title": "main is red: rosetta-audit", "created_at": old}]

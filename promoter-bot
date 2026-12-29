@@ -8834,6 +8834,11 @@ def red_main_issues() -> list[dict]:
 RED_MAIN_ALERT_H = 2.0  # owner 2026-12-02: main red this long pushes a phone alert even while a worker or a question is on it
 
 
+# Slow, not broken: nothing on main fails, and only the next nightly can prove a fix, so 2 h open is normal.
+SLOW_NOT_RED = ("main is red: CI time watch",)
+SLOW_ALERT_H = 72.0
+
+
 def alert_stale_red_main(issues: list[dict], notifier=None, hours: float = RED_MAIN_ALERT_H) -> list[str]:
     """Owner 2026-12-02: main sat red ~6.5 h behind an owner question that auto-held after two ticks (a one-file corpus
     re-plant, keyword-rosetta#186). Every open `ci-red-main` issue older than `hours` pushes one phone alert, whether a
@@ -8843,7 +8848,8 @@ def alert_stale_red_main(issues: list[dict], notifier=None, hours: float = RED_M
     sent: list[str] = []
     for i in issues:
         t = parse_iso(i.get("created_at"))
-        if not t or now() - t < dt.timedelta(hours=hours):
+        limit = SLOW_ALERT_H if i.get("title") in SLOW_NOT_RED else hours
+        if not t or now() - t < dt.timedelta(hours=limit):
             continue
         n = int(i["number"])
         age = (now() - t).total_seconds() / 3600
