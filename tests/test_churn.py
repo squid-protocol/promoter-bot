@@ -1408,6 +1408,41 @@ def test_precheck_finds_the_mechanical_send_back_reasons(churn, tmp_path):
     assert churn.precheck_problems({"worktree": str(clean)}, GOOD_BODY, gates=ok) == []  # launched before the flag: unknown
 
 
+def test_precheck_sends_back_an_engine_change_without_its_local_pass(churn, tmp_path, monkeypatch):
+    ok = lambda: subprocess.CompletedProcess([], 0, "6/6 gates pass", "")  # noqa: E731
+    monkeypatch.setattr(churn, "RUNS", tmp_path / "runs")
+    wt = _repo_with_conflict(tmp_path, conflict=False)
+
+    def probs(**meta):
+        return churn.precheck_problems({"worktree": str(wt), **meta}, GOOD_BODY, gates=ok)
+
+    assert probs() == []  # a branch older than the tool
+    tool = wt / churn.ENGINE_CHECK
+    tool.parent.mkdir(parents=True)
+    refuse = "import sys\nassert sys.argv[1:] == ['--status']\nprint('this branch changes the engine and has no local pass')\nsys.exit(1)\n"
+    tool.write_text(refuse)
+    assert probs(task="slice 1") == ["this branch changes the engine and has no local pass"]
+    # a fix on an open PR is not held to it, nor is that fix's own send-back; a new PR's send-back is
+    fix = "Fix PR #9 (churn/7-a): conflicts with main"
+    for rid, task in (("7-fix", fix), ("7-new", "slice 1")):
+        (tmp_path / "runs" / rid).mkdir(parents=True)
+        (tmp_path / "runs" / rid / "meta.json").write_text(json.dumps({"run_id": rid, "task": task}))
+    assert probs(task=fix) == [] and probs(task="again", precheck_of="7-fix") == []
+    assert len(probs(task="again", precheck_of="7-new")) == 1 and len(probs(task="again", resume_of="7-new")) == 1
+    assert len(probs(task="next slice", continue_of="7-fix", resume_of="7-fix")) == 1  # new work in a warm session
+    assert probs(task="RESCUE (Fix PR #9, Opus): back again") == [] and probs(task="PR-fix #9: conflicts with main") == []
+    for new_pr in ("Fold companion PRs (#5): conflicts", "Rebless batch (#5): conflicts", "REGRAFT (PR #9): conflicts"):
+        assert len(probs(task=new_pr)) == 1
+    monkeypatch.setitem(churn.HOST, "engine_check", False)
+    assert probs(task="slice 1") == []  # a host that cannot run the check
+    monkeypatch.delitem(churn.HOST, "engine_check")
+    tool.write_text("raise SystemExit('broken')\n")
+    assert probs(task="slice 1") == []  # a broken tool is logged, not blamed on the PR
+    assert "engine check status could not be read" in churn.LOG.read_text()
+    tool.write_text("print('ok: nothing to check')\n")
+    assert probs(task="slice 1") == []
+
+
 def test_precheck_holds_the_file_cap_unless_the_body_states_an_exception(churn, tmp_path):
     ok = lambda: subprocess.CompletedProcess([], 0, "6/6 gates pass", "")  # noqa: E731
     wt = _repo_with_conflict(tmp_path, conflict=False)  # h.txt is data: regenerated, not counted

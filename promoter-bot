@@ -56,7 +56,8 @@ from pathlib import Path
 # {"project_root": "...", "state_dir": "...", "repo_dir": "...", "worktree_dir": "...", "repo": "org/name",
 #  "dashboard_repo": "org/name", "tick_cwd": "...", "python": ".../bin/python",
 #  "bot_prs": {"auto/branch-prefix": "workflow-that-rebuilds-it.yml"}, "host_id": "box1",
-#  "host": {"milestones": [...], "exclude_milestones": [...], "labels": [...], "capabilities": [...], "roles": [...]}};
+#  "host": {"milestones": [...], "exclude_milestones": [...], "labels": [...], "capabilities": [...], "roles": [...],
+#           "engine_check": false}};  (false: this host lacks the tools or corpora to run the engine check)
 #  anything missing gets a default below (no "host" section = this host takes everything and does every role).
 CONFIG_FILE = Path(os.environ.get("PROMOTER_BOT_CONFIG", str(Path.home() / ".config/promoter-bot/config.json")))
 
@@ -128,6 +129,7 @@ WORKER_ENV = {
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
 }
 SELFSCAN_PY = _CFG.get("python", sys.executable)  # the repo's own venv
+ENGINE_CHECK = "tests/tools/engine_ship_check.py"  # in the target repo: every CI check an engine change can fail
 AGY_WORKER = shutil.which("agy-worker") or str(Path.home() / ".local/bin/agy-worker")
 # agy lane (owner 2026-10-12): its own quota and pause; overridable in state["agy"].
 AGY_DEFAULT = {"enabled": True, "model": "gemini-3.8-flash-high", "max_running": 1, "timeout_s": 3600,
@@ -1145,6 +1147,36 @@ def fill_class_section(meta: dict, body: str, report: str, names: list[str] | No
     return r.returncode == 0
 
 
+# narrower than PR_FIX_TASK: a companion fold, a rebless batch and a regraft mention conflicts but open a new PR
+OPEN_PR_FIX = re.compile(r"(?i)\s*(?:rescue \()?(?:fix pr|pr-fix) #\d+")
+
+
+def fixes_open_pr(meta: dict) -> bool:
+    """Whether this run, or the run it was sent back from, is a fix on a PR whose CI already ran."""
+    for _ in range(10):  # a chain is a few runs long; never loop on a bad record
+        if OPEN_PR_FIX.match(meta.get("task") or ""):
+            return True
+        parent = meta.get("precheck_of") or (not meta.get("continue_of") and meta.get("resume_of"))
+        if not parent or not (meta := _run_meta(parent)):
+            return False
+    return False
+
+
+def engine_check_problem(meta: dict) -> str:
+    """2026-12-30: 25 of 102 churn PRs that changed the engine went red, 11 of 122 of the others, mostly on checks
+    gitgalaxy's engine_ship_check.py runs locally. Reads the pass the worker's run of it recorded; runs no check.
+    Empty for a fix on an open PR (each engine merge from main drops the pass: ~13 min per conflict fix), on a host
+    that cannot run it (config `host.engine_check: false`), and for a branch older than the tool."""
+    wt = Path(meta["worktree"])
+    if HOST.get("engine_check") is False or fixes_open_pr(meta) or not (wt / ENGINE_CHECK).is_file():
+        return ""
+    r = run([SELFSCAN_PY, ENGINE_CHECK, "--status"], cwd=str(wt), timeout=120)
+    why = next((x for x in r.stdout.splitlines() if x.startswith("this branch changes the engine")), "")
+    if r.returncode and not why:  # the tool broke: say so in the log, never blame the PR for it
+        log(f"engine check status could not be read in {wt}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return why if r.returncode else ""
+
+
 def precheck_problems(meta: dict, body: str, gates=None) -> list[str]:
     """The mechanical problems a reviewer would otherwise send back (2026-10-16: about half of 22 send-backs were
     these): conflicts with main, a workflow edited without an allow_workflows item, a PR body without its class table,
@@ -1183,6 +1215,8 @@ def precheck_problems(meta: dict, body: str, gates=None) -> list[str]:
         out += probs
         for x in detail:  # precheck.log on this host only; the problems above stay name-free
             print(f"internal-only name: {x}")
+    if why := engine_check_problem(meta):
+        out.append(why)
     g = (gates or (lambda: run([str(Path(wt) / "tests/tools/box/heavy-run.sh"), sys.executable, "tests/tools/pr_gates.py",
                                 "--fast"], cwd=wt, timeout=1800)))()
     if g.returncode:
@@ -1212,7 +1246,8 @@ def precheck_grants(st: dict, meta: dict) -> dict:
 # the worker opened the PR, the gate's precheck found it over the cap, and a second run split it. The worker now runs
 # the same check before `gh pr create`.
 SELFCHECK_NOTE = ("\n\nBefore `gh pr create`: write the PR body to a file and run `churn selfcheck --body <file>` in your "
-                  "worktree. It is the gate's pre-review check (conflicts with main, workflow grant, class section, the "
+                  "worktree. It is the gate's pre-review check (conflicts with main, workflow grant, class section, an "
+                  "engine change without its `engine_ship_check.py` pass, the "
                   f"{FILE_CAP_RULE}) without the slow gates. Fix everything it lists first (over the cap: keep the first "
                   f"slice of {FILE_CAP} or fewer hand-written files and list the rest under Remaining slices), then open the PR "
                   "with `--body-file <file>`. A PR it would fail costs a send-back run.\n")
