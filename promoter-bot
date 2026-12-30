@@ -1147,6 +1147,17 @@ def fill_class_section(meta: dict, body: str, report: str, names: list[str] | No
     return r.returncode == 0
 
 
+# gitgalaxy #9119: PRs labelled `golden:owed` commit no snapshots; golden-group.yml there blesses and merges them together.
+# It labels what it cannot finish: a member that did not apply or whose bless failed twice, or the group's own draft PR when
+# the bless moved something no member showed. Its comment on the PR says which, and that is the worker's brief.
+GROUP_FIX = "golden:needs-fix"
+GROUP_FIX_TASK = (" The golden group could not finish this PR: read the newest `golden-group` comment on it, or its description "
+                  "when its branch starts with `golden-group/`. Fix the cause in the engine or its tests. Do not bless and do "
+                  "not commit snapshots. On a member, push the fix, keep `golden:owed`, and take `golden:needs-fix` off. On a "
+                  "group's own PR, fix the member PR it names on that member's branch, then close the group's PR: the next "
+                  "group takes the members again.")
+
+
 # narrower than PR_FIX_TASK: a companion fold, a rebless batch and a regraft mention conflicts but open a new PR
 OPEN_PR_FIX = re.compile(r"(?i)\s*(?:rescue \()?(?:fix pr|pr-fix) #\d+")
 
@@ -1172,6 +1183,12 @@ def engine_check_problem(meta: dict) -> str:
         return ""
     r = run([SELFSCAN_PY, ENGINE_CHECK, "--status"], cwd=str(wt), timeout=120)
     why = next((x for x in r.stdout.splitlines() if x.startswith("this branch changes the engine")), "")
+    if why and not any(SNAPSHOT_RE.match(f) for f in
+                       run(["git", "-C", str(wt), "diff", "--name-only", "origin/main...HEAD"], timeout=60).stdout.split()):
+        # gitgalaxy #9119: a PR that commits no snapshots leaves them to its golden group and needs every other pass.
+        # Without the `golden:owed` label CI's golden check still turns it red. An older tool has no --owed: refused as before
+        if run([SELFSCAN_PY, ENGINE_CHECK, "--status", "--owed"], cwd=str(wt), timeout=120).returncode == 0:
+            return ""
     if r.returncode and not why:  # the tool broke: say so in the log, never blame the PR for it
         log(f"engine check status could not be read in {wt}: {(r.stderr or r.stdout).strip()[-200:]}")
     return why if r.returncode else ""
@@ -10192,6 +10209,7 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
         sent_back = verdict_at_head(state, n, v) == "send-back"
         why = [w for w, hit in (("conflicts with main", v.get("mergeable_state") == "dirty"),
                                 ("shepherd:needs-fix", "shepherd:needs-fix" in v.get("labels", [])),
+                                (GROUP_FIX, GROUP_FIX in v.get("labels", [])),
                                 ("review sent it back", sent_back)) if hit]
         if not why:
             continue
@@ -10321,6 +10339,8 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
                   f"changes: to defer it use `churn queue wait`, never `churn queue rm`.)" if sent_back and note else "")
         if "shepherd:needs-fix" in why and CI_RED.get(int(n)):
             review += f" Red at this head (ci_digest): {CI_RED[int(n)]}."
+        if GROUP_FIX in why:
+            review += GROUP_FIX_TASK
         regen = None
         # a red or a send-back needs a worker's judgement: no recipe
         if why == ["conflicts with main"] and not rescue and (steps := regen_recipe(cfiles)):
