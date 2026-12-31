@@ -78,3 +78,11 @@ def test_two_orphans_are_both_adopted_and_the_rest_are_ignored(churn):
     assert len(lines) == 2
     nums = {p["number"] for p in churn.load_state()["prs"]}
     assert nums == {11544, 11557}
+
+
+def test_a_golden_groups_pr_is_adopted_only_when_it_needs_a_fix(churn):
+    pr = _pr(50, "golden-group/7-ab12cd34")
+    assert churn.adopt_orphan_prs({"running": []}, _OrphanGH([pr]).gh) == []
+    pr["labels"] = [{"name": churn.GROUP_FIX}]
+    [line] = churn.adopt_orphan_prs({"running": []}, _OrphanGH([pr]).gh)
+    assert "#50" in line and churn.load_state()["prs"][0]["issue"] == 50
