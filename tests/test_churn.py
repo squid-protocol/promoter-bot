@@ -1422,6 +1422,16 @@ def test_precheck_sends_back_an_engine_change_without_its_local_pass(churn, tmp_
     refuse = "import sys\nassert sys.argv[1:] == ['--status']\nprint('this branch changes the engine and has no local pass')\nsys.exit(1)\n"
     tool.write_text(refuse)
     assert probs(task="slice 1") == ["this branch changes the engine and has no local pass"]
+    # a branch with no snapshots may leave them to its golden group; one that commits them may not
+    tool.write_text("import sys\nif '--owed' in sys.argv: sys.exit(0)\nprint('this branch changes the engine and has no local pass')\nsys.exit(1)\n")
+    assert probs(task="slice 1") == []
+    snapshot = wt / "tests/golden_master_audit/a.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("{}\n")
+    _git(wt, "add", "tests/golden_master_audit/a.json")
+    _git(wt, "commit", "-q", "-m", "a snapshot")
+    assert len(probs(task="slice 1")) == 1
+    tool.write_text(refuse)
     # a fix on an open PR is not held to it, nor is that fix's own send-back; a new PR's send-back is
     fix = "Fix PR #9 (churn/7-a): conflicts with main"
     for rid, task in (("7-fix", fix), ("7-new", "slice 1")):
@@ -7524,6 +7534,16 @@ def test_the_nudge_leaves_a_recent_or_live_pass_and_unlabelled_prs_alone(churn, 
     assert len(reads) == (1 if snap is NUDGE_SNAP else 0)  # no labelled PR: no API read either
 
 
+def test_a_golden_group_run_is_started_only_for_an_approved_owed_pr(churn, monkeypatch):
+    put(churn)
+    reads, calls, gh, sh = _nudge(churn, monkeypatch, 65)
+    pr = lambda *labels: {"7": {"state": "open", "labels": ["golden:owed", *labels]}}  # noqa: E731
+    for waits in (pr(), pr("shepherd:merge", churn.GROUP_FIX)):
+        assert churn.golden_group_nudge(churn.load_state(), waits, gh, sh) == [] and reads == [] and calls == []
+    out = churn.golden_group_nudge(churn.load_state(), pr("shepherd:merge"), gh, sh)
+    assert calls == [["gh", "workflow", "run"]] and "golden-group.yml" in reads[0] and "golden group run 65 min ago" in out[0]
+
+
 def test_the_nudge_is_off_without_a_workflow_or_under_quota_pressure(churn, monkeypatch):
     put(churn)
     reads, calls, gh, sh = _nudge(churn, monkeypatch, 65)
@@ -7963,3 +7983,19 @@ def test_a_partial_slice_another_host_already_noted_is_deleted(churn, monkeypatc
         assert churn.drop_repeat_comment(4, json.dumps(mine)) is dropped
         assert [c[-1] for c in calls] == ([f"repos/{churn.REPO}/issues/comments/20"] if dropped else [])
     assert churn.drop_repeat_comment(4, "{}") is False
+
+
+def test_a_pr_a_golden_group_could_not_finish_gets_a_worker_told_not_to_bless(churn):
+    for branch, draft in (("churn/70-x", False), ("golden-group/7-ab12", True)):
+        st = {"prs": [], "queue": [], "running": []}
+        snap = {"7": {"state": "open", "head": "h7", "branch": branch, "labels": ["golden:owed", churn.GROUP_FIX],
+                      "mergeable_state": "blocked", "draft": draft}}
+        assert churn.queue_pr_fixes(st, snap, triage=lambda n: 1 / 0) == ["#7"]
+        assert "golden:needs-fix" in st["queue"][0]["task"] and "Do not bless" in st["queue"][0]["task"]
+
+
+def test_an_owed_pr_waiting_for_its_group_gets_no_worker(churn):
+    st = {"prs": [], "queue": [], "running": []}
+    snap = {"7": {"state": "open", "head": "h7", "branch": "churn/70-x", "labels": ["golden:owed", "shepherd:merge"], "mergeable_state": "blocked"}}
+    assert churn.queue_pr_fixes(st, snap, triage=lambda n: 1 / 0) == [] and st["queue"] == []
+    assert churn.rebless_owed(st, snap, files=lambda n, h: {"gitgalaxy/core/detector.py"}) == []
