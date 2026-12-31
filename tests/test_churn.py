@@ -7536,12 +7536,16 @@ def test_the_nudge_leaves_a_recent_or_live_pass_and_unlabelled_prs_alone(churn, 
 
 def test_a_golden_group_run_is_started_only_for_an_approved_owed_pr(churn, monkeypatch):
     put(churn)
-    reads, calls, gh, sh = _nudge(churn, monkeypatch, 65)
-    pr = lambda *labels: {"7": {"state": "open", "labels": ["golden:owed", *labels]}}  # noqa: E731
-    for waits in (pr(), pr("shepherd:merge", churn.GROUP_FIX)):
-        assert churn.golden_group_nudge(churn.load_state(), waits, gh, sh) == [] and reads == [] and calls == []
-    out = churn.golden_group_nudge(churn.load_state(), pr("shepherd:merge"), gh, sh)
-    assert calls == [["gh", "workflow", "run"]] and "golden-group.yml" in reads[0] and "golden group run 65 min ago" in out[0]
+    reads, calls, runs_gh, sh = _nudge(churn, monkeypatch, 65)
+    found = [{"number": 7, "labels": [{"name": "golden:owed"}, {"name": churn.GROUP_FIX}]}]
+    gh = lambda path: (reads.append(path) or found) if "/issues?" in path else runs_gh(path)  # noqa: E731
+    assert churn.golden_group_nudge(churn.load_state(), gh, sh) == [] and calls == []
+    found = [{"number": 8, "labels": [{"name": "golden:owed"}, {"name": "shepherd:merge"}]}]
+    out = churn.golden_group_nudge(churn.load_state(), gh, sh)
+    assert calls == [["gh", "workflow", "run"]] and "golden group run 65 min ago" in out[0] and "#8" in out[0]
+    assert "labels=golden:owed,shepherd:merge" in reads[0] and "golden-group.yml" in reads[-1]
+    n = len(reads)
+    assert churn.golden_group_nudge(churn.load_state(), gh, sh) == [] and len(reads) == n  # not again for 20 minutes
 
 
 def test_the_nudge_is_off_without_a_workflow_or_under_quota_pressure(churn, monkeypatch):

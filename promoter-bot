@@ -6420,10 +6420,14 @@ def reconcile_nudge(state: dict, snap: dict | None, gh=None, sh=None) -> list[st
     return nudge_workflow(state, "reconcile_nudge", RECONCILE_WF, waiting, "shepherd pass", gh, sh)
 
 
-def golden_group_nudge(state: dict, snap: dict | None, gh=None, sh=None) -> list[str]:
-    """The same for the golden groups, while an approved `golden:owed` PR waits for one."""
-    waiting = [int(n) for n, v in (snap or {}).items() if v.get("state") == "open"
-               and {"golden:owed", "shepherd:merge"} <= (labels := set(v.get("labels") or ())) and GROUP_FIX not in labels]
+def golden_group_nudge(state: dict, gh=None, sh=None) -> list[str]:
+    """The same for the golden groups, while an approved `golden:owed` PR waits for one. It asks GitHub, not the snapshot:
+    that holds only the PRs churn watches, and the first owed PR (gitgalaxy #12643) came from a headed session."""
+    t = parse_iso((state.get("golden_group_nudge") or {}).get("checked"))
+    if not GROUP_WF or QUOTA_MODE != "ok" or (t and now() - t < dt.timedelta(minutes=RECONCILE_EVERY_MIN)):
+        return []
+    found = (gh or gh_json)(f"repos/{REPO}/issues?state=open&labels=golden:owed,shepherd:merge&per_page=100")
+    waiting = [i["number"] for i in found if GROUP_FIX not in {x["name"] for x in i.get("labels") or []}]
     return nudge_workflow(state, "golden_group_nudge", GROUP_WF, waiting, "golden group run", gh, sh)
 
 
@@ -6559,15 +6563,18 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
     (gitgalaxy #11544/#11497/#11549/#11557, found 2026-12-20: none ever entered state["prs"] or churn-log.md here).
     Adopt any such PR with the same bare shape reap() itself writes for a self-opened one, so it joins the normal
     review queue next tick. Skip one whose issue a live run here already has (it may be about to open/claim this PR
-    itself) and one younger than ORPHAN_PR_MIN_AGE_MIN (still mid-push). Returns log lines."""
+    itself) and one younger than ORPHAN_PR_MIN_AGE_MIN (still mid-push). A golden group's own PR is adopted too once it
+    carries `golden:needs-fix`: a workflow opened it, so nobody else would send it a worker. Returns log lines."""
     gh = gh or gh_json
     live_issues = {r.get("issue") for r in state.get("running", [])}
     lines = []
     for pr in gh(f"repos/{REPO}/pulls?state=open&per_page=100"):
-        m = re.match(r"churn/(\d+)-", str((pr.get("head") or {}).get("ref") or ""))
-        if not m:
+        ref, n = str((pr.get("head") or {}).get("ref") or ""), pr.get("number")
+        m = re.match(r"churn/(\d+)-", ref)
+        stuck = ref.startswith("golden-group/") and GROUP_FIX in {x.get("name") for x in pr.get("labels") or []}
+        if not (m or stuck):
             continue
-        n, issue = pr.get("number"), int(m[1])
+        issue = int(m[1]) if m else n
         if issue in live_issues:
             continue
         opened = parse_iso(pr.get("created_at"))
@@ -6577,8 +6584,10 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
             if any(pr_num(p) == n for p in st.get("prs", [])):
                 continue
             st.setdefault("prs", []).append({"number": n, "issue": issue,
-                                             "note": "adopted: open churn/ branch PR this host never launched"})
-        lines.append(f"PR #{n} (#{issue}): adopted for review -- a churn/ branch PR none of this host's runs opened")
+                                             "note": "adopted: a golden group that needs a fix" if stuck else
+                                             "adopted: open churn/ branch PR this host never launched"})
+        lines.append(f"PR #{n}: adopted -- a golden group that needs a fix" if stuck else
+                     f"PR #{n} (#{issue}): adopted for review -- a churn/ branch PR none of this host's runs opened")
     return lines
 
 
@@ -12043,7 +12052,7 @@ def cmd_tick(a) -> int:
                 for line in (reconcile_nudge(state, snap) if host_role("bot_prs") else []):
                     log(line)
             with contextlib.suppress(Exception):
-                for line in (golden_group_nudge(state, snap) if host_role("bot_prs") else []):
+                for line in (golden_group_nudge(state) if host_role("bot_prs") else []):
                     log(line)
             SNAP.write_text(json.dumps(snap, indent=1))  # a cache for other commands; nothing diffs it any more
             with edit_state() as st:
