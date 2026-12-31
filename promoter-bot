@@ -6464,7 +6464,9 @@ def tend_bot_prs(gh=None, sh=None, open_issue=None, gate_probe=None) -> list[str
     current main; skipped while a run is queued or running); a failed check -> rerun the failed jobs; still red after
     that -> page the owner and open one fix issue for a worker (queue_bot_pr_red); open over BOT_PR_STUCK_H -> a daily
     page naming it. The issue closes when the bot PR is no longer open. Returns log lines."""
-    prefixes = _CFG.get("bot_prs") or {}
+    prefixes = dict(_CFG.get("bot_prs") or {})
+    if prefixes and GROUP_WF:
+        prefixes.setdefault("golden-group/", GROUP_WF)
     if not prefixes:
         return []
     gh, sh = gh or gh_json, sh or run
@@ -6475,8 +6477,8 @@ def tend_bot_prs(gh=None, sh=None, open_issue=None, gate_probe=None) -> list[str
     for pr in gh(f"repos/{REPO}/pulls?state=open&per_page=100"):
         ref = pr["head"]["ref"]
         wf = next((w for pre, w in prefixes.items() if ref.startswith(pre)), None)
-        if not wf:
-            continue
+        if not wf or GROUP_FIX in {lb.get("name") for lb in (pr.get("labels") or ())}:
+            continue  # a golden group with GROUP_FIX already has a worker (adopt_orphan_prs)
         n, head = pr["number"], pr["head"]["sha"]
         mem = seen.get(str(n)) or {}
         if mem.get("head") != head:  # a new head starts over, but keeps its fix issue (one per bot PR, not per head)
@@ -6592,6 +6594,13 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
 
 
 def bot_pr_red_brief(n: int | str, ref: str, names: str, k: int | str) -> str:
+    if ref.startswith("golden-group/"):  # built from open PRs, not from main's data (gitgalaxy #9119)
+        return (f"Golden group PR #{n} (branch `{ref}`) is still red after a rerun ({names}), so it cannot merge and no other "
+                f"group can start. Read its failures (`tests/tools/ci_digest.py {n}`). Its description names its member PRs. "
+                "Fix the cause on the branch of the member that brings it, commit no snapshots, and take `shepherd:merge` off "
+                "that member before you push and put it back when its other checks are green. If main itself is the cause, "
+                f"fix it on main. Then close #{n}: the next group blesses the members again. If #{n} has merged or closed "
+                f"already, close #{k} with a comment and change nothing.")
     return (f"Bot PR #{n} (branch `{ref}`) is still red after a rerun ({names}), so its auto-merge is blocked. Never "
             f"push to the bot branch: it is rebuilt from main. Read its failures (`tests/tools/ci_digest.py {n}`) and "
             f"fetch its data (`git fetch origin {ref}`). Then fix the cause on main in one PR that says `Fixes #{k}`. "

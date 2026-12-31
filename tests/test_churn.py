@@ -3807,6 +3807,37 @@ def test_bot_pr_red_check_is_rerun_once_then_pages(bot):
     assert churn.tend_bot_prs(g.gh, g.sh) == []  # paged once per head
 
 
+def _group_gh(g, labels=()):
+    """The same fake, with its bot PR on a golden-group branch."""
+    def gh(path):
+        got = g.gh(path)
+        if path.startswith("repos/o/r/pulls?"):
+            got[0]["head"]["ref"] = "golden-group/1-2-abc"
+            got[0]["labels"] = [{"name": x} for x in labels]
+        return got
+    return gh
+
+
+def test_a_red_golden_group_gets_a_rerun_then_a_worker_told_to_fix_the_member(bot):
+    churn, pages = bot
+    g = _BotGH(runs=[{"id": 7, "name": "full-suite", "conclusion": "failure", "run_attempt": 1}])
+    [line] = churn.tend_bot_prs(_group_gh(g), g.sh)
+    assert "reran" in line
+    g.runs[0]["run_attempt"] = 2
+    [line] = churn.tend_bot_prs(_group_gh(g), g.sh, open_issue=lambda n, ref, names: 77)
+    assert "fix issue #77" in line and pages == ["bot-pr-5317"]
+    state = {}
+    churn.queue_bot_pr_red(state)
+    [item] = state["queue"]
+    assert item["issue"] == 77 and "member" in item["task"] and "commit no snapshots" in item["task"]
+
+
+def test_a_golden_group_that_already_has_a_worker_is_left_to_it(bot):
+    churn, _ = bot
+    g = _BotGH(state="dirty")
+    assert churn.tend_bot_prs(_group_gh(g, [churn.GROUP_FIX]), g.sh) == [] and g.calls == []
+
+
 def test_bot_prs_off_without_config_and_churn_prs_are_ignored(bot, monkeypatch):
     churn, _ = bot
     g = _BotGH(state="dirty")
