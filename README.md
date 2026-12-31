@@ -56,6 +56,11 @@ A run that ends without a result (its process vanished, the network dropped, a u
   measure` (the gate every 6 h) reads the repo's evidence reports, counts programs per level, writes `progress-snapshots/goal-*.json` and names
   the programs that do not translate whole and no open issue mentions; the model tick is asked to file those. A
   checklist line that merged 3 partial slices is requeued as "SPLIT FIRST" so it gets broken up instead of cycling.
+- **Checklists.** A worker's PR body reports on its issue's `- [ ]` lines (`Checklist: done|partial [c:<key>]`, or
+  `Checklist: none -- <why>`); `selfcheck` and the precheck send back one that says nothing, or that closes an issue
+  with lines not reported done. The gate ticks the boxes: at the merge for the PRs it watches, every 30 min for every
+  other landed PR (headed sessions, golden-group members), and once a day for lines that name graph-shape cases main's
+  catalogs have settled (`case_catalogs`, `""` = off).
 - **Housekeeping.** Removes finished worktrees, reaps stale containers, keeps a daily scorecard.
 - **Alerts (ntfy).** Gate crashes, Claude or GitHub login failures, disk RED, long or looping usage limits, worker
   failure streaks, owner items waiting 12 h, a stale gate (hourly watchdog), a reboot, and a summary after an

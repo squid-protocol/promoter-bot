@@ -1234,6 +1234,7 @@ def precheck_problems(meta: dict, body: str, gates=None) -> list[str]:
             print(f"internal-only name: {x}")
     if why := engine_check_problem(meta):
         out.append(why)
+    out += checklist_problems(meta, body)
     g = (gates or (lambda: run([str(Path(wt) / "tests/tools/box/heavy-run.sh"), sys.executable, "tests/tools/pr_gates.py",
                                 "--fast"], cwd=wt, timeout=1800)))()
     if g.returncode:
@@ -1264,7 +1265,7 @@ def precheck_grants(st: dict, meta: dict) -> dict:
 # the same check before `gh pr create`.
 SELFCHECK_NOTE = ("\n\nBefore `gh pr create`: write the PR body to a file and run `churn selfcheck --body <file>` in your "
                   "worktree. It is the gate's pre-review check (conflicts with main, workflow grant, class section, an "
-                  "engine change without its `engine_ship_check.py` pass, the "
+                  "engine change without its `engine_ship_check.py` pass, the issue's checklist lines not reported, the "
                   f"{FILE_CAP_RULE}) without the slow gates. Fix everything it lists first (over the cap: keep the first "
                   f"slice of {FILE_CAP} or fewer hand-written files and list the rest under Remaining slices), then open the PR "
                   "with `--body-file <file>`. A PR it would fail costs a send-back run.\n")
@@ -2234,8 +2235,9 @@ def checklist_note(issue: int) -> str:
     return ("\n\nIssue checklist (unticked lines and their keys):\n"
             + "".join(f"- [c:{c['key']}] {c['text'][:200]}\n" for c in lines)
             + "For each line this PR works on, put one line in the PR body: `Checklist: done [c:<key>]` if the PR "
-              "completes it, else `Checklist: partial [c:<key>] -- <what is left>`. Never edit the issue: the gate "
-              "ticks the box when the PR merges.\n")
+              "completes it, else `Checklist: partial [c:<key>] -- <what is left>`. A PR that works on none of them says "
+              "`Checklist: none -- <why>`; one that closes the issue reports every line done. The gate sends back a PR "
+              "that says nothing. Never edit the issue: the gate ticks the box when the PR merges.\n")
 
 
 WORKFLOW_GRANT_HOURS = 24
@@ -11295,6 +11297,153 @@ def note_stale_lines(st: dict, issue: int, found: list[dict]) -> list[str]:
     return new
 
 
+# Owner 2026-12-31: boxes still went stale. Of the last 300 merged PRs, 64 of 154 churn PRs on an issue with a checklist
+# reported on no line, and nothing sent them back; a PR that closed its issue, a headed session's PR and a golden group's
+# member (closed, not merged) were never settled at all; and 100 lines naming a graph-shape case stayed open after another
+# issue's PR had made the case `supported`. So: the precheck asks for the report, and two sweeps tick what settle_check
+# does not see. Neither closes an issue or queues work.
+CHECK_NONE_RE = re.compile(r"\bChecklist:?\W*none\b\W*\w", re.I)  # `Checklist: none -- <why>`
+CLOSES_NUM_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
+PR_ISSUES_RE = re.compile(r"\b(?:part of|close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(#\d+(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)#\d+)*)",
+                          re.I)
+GROUP_MEMBER_RE = re.compile(r"<!-- golden-group:member pr=(\d+)\b")
+TICK_TAIL_RE = re.compile(r"\s*\((?:#\d+|[^()]*)\)$")  # what tick_line appends
+TICK_SWEEP_MIN = 30
+TICK_GRACE_MIN = 60  # the host that watches a PR settles it first: that also comments and queues the next line
+CASE_CATALOGS = _CFG.get("case_catalogs", "tests/graph_shapes/*/catalog.toml")  # "" turns the case sweep off
+CASE_SWEEP_H = 24
+CASE_ID_RE = re.compile(r"\b(?:CALL|IMP)-[A-Z0-9]+-\d+\b")
+CASE_LINE_RE = re.compile(r"^`(?:CALL|IMP)-[A-Z0-9]+-\d+`|<!--gp:(?!probe/)")  # a line that IS cases, not one citing them
+
+
+def checklist_problems(meta: dict, body: str) -> list[str]:
+    """What a churn PR's body leaves unsaid about its issue's checklist: no report on any line, or an issue it closes
+    with lines not reported done. An unreadable issue is no problem of the PR's."""
+    if not meta.get("issue") or not body.strip():  # no body yet: `churn selfcheck` without --body
+        return []
+    own, closes = int(meta["issue"]), {int(n) for n in CLOSES_NUM_RE.findall(body)}
+    checks = pr_checks(body).get("checks", [])
+    reported, done = {k for _, k, _ in checks}, {k for s, k, _ in checks if s == "done"}
+    out = []
+    for n in sorted({own} | closes):
+        try:
+            items = checklist(gh_json(f"repos/{REPO}/issues/{n}").get("body"))
+        except (RuntimeError, ValueError, AttributeError):
+            continue
+        left = [c for c in items if not c["done"] and c["key"] not in done]
+        keys = "; ".join(f"[c:{c['key']}] {c['text'][:70]}" for c in left[:12]) + ("; ..." if len(left) > 12 else "")
+        known = {k for c in items for k in (c["key"], check_key(TICK_TAIL_RE.sub("", c["text"])))}
+        if n in closes and left:
+            out.append(f"the PR body closes #{n} but does not report these checklist lines done: {keys}. Add `Checklist: done "
+                       f"[c:<key>]` for each line that is done; if one is not, write `Part of #{n}` instead of closing it")
+        elif n == own and left and not (reported & known) and not CHECK_NONE_RE.search(body):
+            out.append(f"the PR body does not say what it did for #{n}'s checklist: add `Checklist: done [c:<key>]` or "
+                       f"`Checklist: partial [c:<key>] -- <what is left>` for each line it works on, or `Checklist: none -- "
+                       f"<why>`. Open lines: {keys}")
+    return out
+
+
+def tick_keys(n: int, keys: dict[str, int | str], gh=None, sh=None) -> list[str]:
+    """Tick issue #n's unticked lines among `keys` (key -> the PR number, or a note). Read just before the write."""
+    body = new = str((gh or gh_json)(f"repos/{REPO}/issues/{n}").get("body") or "")
+    ticked = []
+    for k, why in keys.items():
+        if (t := tick_line(new, k, why if isinstance(why, int) else None, why if isinstance(why, str) else "")) is not None:
+            new, ticked = t, [*ticked, k]
+    if new != body:
+        r = (sh or run)(["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{n}", "--input", "-"], input=json.dumps({"body": new}))
+        if r.returncode:
+            raise RuntimeError(f"PATCH #{n}: {r.stderr.strip()[:160]}")
+    return ticked
+
+
+def pr_issue_refs(p: dict) -> set[int]:
+    """The issues a PR says it belongs to: `Part of` / `Closes` in its title or body, and its churn branch."""
+    text = f"{p.get('title') or ''}\n{p.get('body') or ''}"
+    out = {int(x) for m in PR_ISSUES_RE.finditer(text) for x in re.findall(r"\d+", m.group(1))}
+    if m := re.match(r"churn/(\d+)-", str((p.get("head") or {}).get("ref") or "")):
+        out.add(int(m.group(1)))
+    return out
+
+
+def tick_landed_prs(state: dict, gh=None, sh=None) -> list[str]:
+    """Tick the lines reported `done` by any landed PR, whoever opened it. A golden group's members landed with the
+    group's PR. A PR this host still watches, or one closed under TICK_GRACE_MIN ago, is left to settle_check."""
+    rec = state.get("tick_sweep") or {}
+    t = parse_iso(rec.get("t"))
+    if QUOTA_MODE != "ok" or (t and now() - t < dt.timedelta(minutes=TICK_SWEEP_MIN)):
+        return []
+    prs = (gh or gh_json)(f"repos/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100")
+    grouped = {int(x) for p in prs if p.get("merged_at") and str((p.get("head") or {}).get("ref") or "").startswith("golden-group/")
+               for x in GROUP_MEMBER_RE.findall(p.get("body") or "")}
+    seen, watched, notes = list(rec.get("seen") or []), {pr_num(p) for p in state.get("prs", [])}, []
+    for p in prs:
+        n, closed = p["number"], parse_iso(p.get("closed_at"))
+        if (n in seen or n in watched or not (p.get("merged_at") or n in grouped)
+                or not closed or now() - closed < dt.timedelta(minutes=TICK_GRACE_MIN)):
+            continue
+        keys = {k: n for s, k, _ in pr_checks(p.get("body") or "").get("checks", []) if s == "done"}
+        try:
+            for i in sorted(pr_issue_refs(p)) if keys else []:
+                if ticked := tick_keys(i, keys, gh, sh):
+                    notes.append(f"checklist #{i}: ticked {', '.join(ticked)} (landed PR #{n})")
+        except (RuntimeError, ValueError) as e:
+            notes.append(f"checklist sweep of PR #{n} failed, retried next time: {str(e)[:120]}")
+            continue
+        seen.append(n)
+    with edit_state() as st:
+        st["tick_sweep"] = {"t": iso(now()), "seen": seen[-500:]}
+    return notes
+
+
+def case_statuses() -> dict[str, str]:
+    """Case id -> status, from the catalogs on origin/main (each case's `id` line comes before its `status` line)."""
+    r = run(["git", "-C", str(V6), "grep", "-hE", "^(id|status) = ", "origin/main", "--", f":(glob){CASE_CATALOGS}"])
+    out, cur = {}, None
+    for k, v in re.findall(r"""^(id|status) = ["']([^"']*)["']""", r.stdout, re.M):
+        if k == "id":
+            cur = v
+        elif cur:
+            out[cur], cur = v, None
+    return out
+
+
+def case_note(text: str, statuses: dict[str, str]) -> str | None:
+    """The tick note for a line whose named cases are all settled on main, else None. A line that says "and N more"
+    does not name all its cases, so it is left to its worker."""
+    if not CASE_LINE_RE.search(text) or re.search(r"\band \d+ more\b", text):
+        return None
+    got = {statuses.get(x) for x in CASE_ID_RE.findall(text)}
+    if not got or not got <= {"supported", "out-of-contract"}:
+        return None
+    return " / ".join({"supported": "supported", "out-of-contract": "ruled out of contract"}[x]
+                      for x in ("supported", "out-of-contract") if x in got) + " on main"
+
+
+def tick_settled_cases(state: dict, gh=None, sh=None) -> list[str]:
+    """Once a day: tick the open issues' lines whose catalog cases main has settled, whichever issue's PR did it. A line
+    a queued or running item holds is left to that item."""
+    t = parse_iso(state.get("case_sweep"))
+    if not CASE_CATALOGS or QUOTA_MODE != "ok" or (t and now() - t < dt.timedelta(hours=CASE_SWEEP_H)):
+        return []
+    notes = []
+    if statuses := case_statuses():
+        for i in open_issues():
+            held = claimed_checks(state, i["number"])
+            keys = {c["key"]: why for c in checklist(i.get("body")) if not c["done"] and c["key"] not in held
+                    and (why := case_note(c["text"], statuses))}
+            if not keys:
+                continue
+            try:
+                if ticked := tick_keys(i["number"], keys, gh, sh):
+                    notes.append(f"checklist #{i['number']}: ticked {len(ticked)} line(s) whose cases are settled on main")
+            except (RuntimeError, ValueError) as e:
+                notes.append(f"case sweep of #{i['number']} failed: {str(e)[:120]}")
+    with edit_state() as st:
+        st["case_sweep"] = iso(now())
+    return notes
+
+
 def check_task(i: dict, c: dict) -> str:
     k = c["key"]
     return (f"#{i['number']} {i.get('title', '')[:120]} -- checklist item [c:{k}]: \"{c['text'][:300]}\". Do this item "
@@ -12063,6 +12212,10 @@ def cmd_tick(a) -> int:
             with contextlib.suppress(Exception):
                 for line in (golden_group_nudge(state) if host_role("bot_prs") else []):
                     log(line)
+            for sweep in ((tick_landed_prs, tick_settled_cases) if host_role("bot_prs") else ()):
+                with contextlib.suppress(Exception):  # a checklist bug must never stop the gate
+                    for line in sweep(state):
+                        log(line)
             SNAP.write_text(json.dumps(snap, indent=1))  # a cache for other commands; nothing diffs it any more
             with edit_state() as st:
                 for note in settle_closed(st, snap):
