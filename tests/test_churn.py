@@ -7534,6 +7534,16 @@ def test_the_nudge_leaves_a_recent_or_live_pass_and_unlabelled_prs_alone(churn, 
     assert len(reads) == (1 if snap is NUDGE_SNAP else 0)  # no labelled PR: no API read either
 
 
+def test_a_golden_group_run_is_started_only_for_an_approved_owed_pr(churn, monkeypatch):
+    put(churn)
+    reads, calls, gh, sh = _nudge(churn, monkeypatch, 65)
+    pr = lambda *labels: {"7": {"state": "open", "labels": ["golden:owed", *labels]}}  # noqa: E731
+    for waits in (pr(), pr("shepherd:merge", churn.GROUP_FIX)):
+        assert churn.golden_group_nudge(churn.load_state(), waits, gh, sh) == [] and reads == [] and calls == []
+    out = churn.golden_group_nudge(churn.load_state(), pr("shepherd:merge"), gh, sh)
+    assert calls == [["gh", "workflow", "run"]] and "golden-group.yml" in reads[0] and "golden group run 65 min ago" in out[0]
+
+
 def test_the_nudge_is_off_without_a_workflow_or_under_quota_pressure(churn, monkeypatch):
     put(churn)
     reads, calls, gh, sh = _nudge(churn, monkeypatch, 65)
