@@ -9200,6 +9200,8 @@ def rebless_owed(state: dict, snap: dict, files=None, conflicts=None) -> list[di
     for n, v in sorted(snap.items(), key=lambda kv: int(kv[0])):
         if v.get("state") != "open" or "rebless-batch" in str(v.get("branch", "")) or n in owner_held:
             continue
+        if str(v.get("branch", "")).startswith("golden-group/"):
+            continue  # golden_group.py rebuilds its own conflicting groups; its members are no batch's work
         entry = next((p for p in state.get("prs", []) if isinstance(p, dict) and pr_num(p) == int(n)), None)
         if entry and entry.get("verdict") == "hold" and not str(entry.get("note") or "").startswith(FIX_LOOP_NOTE):
             continue  # an owner's / rescue's hold: not ours to batch around
@@ -9261,6 +9263,21 @@ def rebless_batch_issue(prs: list[int]) -> int | None:
     return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None
 
 
+def foreign_batch(issues=None) -> str | None:
+    """Why this host must not open a batch: another host holds an open "Rebless batch" issue. The lock in state["rebless"] is
+    this host's alone: on 2027-01-01 melek (#12784) and nyx (#12787) blessed the same PRs. An unreadable list also says no."""
+    if issues is None:
+        r = run(["gh", "issue", "list", "--repo", REPO, "--state", "open", "--search", f'"{REBLESS_TITLE}" in:title',
+                 "--json", "number,title,labels,assignees"])
+        if r.returncode:
+            return "the open issues could not be read"
+        issues = json.loads(r.stdout)
+    for i in issues:
+        if str(i.get("title", "")).startswith(f"{REBLESS_TITLE}:") and (who := foreign_claim(i)):
+            return f"#{i['number']} is {who}"
+    return None
+
+
 def rebless_batch_task(k: int, prs: list[int]) -> str:
     lst = ",".join(str(p) for p in prs)
     return (f"{REBLESS_TITLE} (#{k}): {len(prs)} open PRs owe a golden rebless ({', '.join(f'#{p}' for p in prs)}): each changes "
@@ -9278,7 +9295,8 @@ def rebless_batch_task(k: int, prs: list[int]) -> str:
             f"note), then close #{k}. At most {REBLESS_BATCH_MAX} PRs per batch; one batch at a time.")
 
 
-def queue_rebless_batch(state: dict, snap: dict, owed: list[dict] | None = None, open_issue=None, read=None) -> list[str]:
+def queue_rebless_batch(state: dict, snap: dict, owed: list[dict] | None = None, open_issue=None, read=None,
+                        foreign=None) -> list[str]:
     """Queue ONE `rebless-batch` ci-lane item when >= REBLESS_BATCH_MIN batchable PRs wait. Returns the log notes."""
     if REBLESS_BATCH_MIN <= 0:
         return []
@@ -9301,6 +9319,9 @@ def queue_rebless_batch(state: dict, snap: dict, owed: list[dict] | None = None,
     if len(ready) < REBLESS_BATCH_MIN:
         return []
     prs = sorted(o["pr"] for o in ready)
+    if why := (foreign or foreign_batch)():
+        log(f"rebless batch not opened: {why}", quiet=True)
+        return []
     if not (k := (open_issue or rebless_batch_issue)(prs)):
         return []  # could not open the issue: try again next tick
     book["batch"] = {"issue": k, "prs": prs, "at": iso(now())}
