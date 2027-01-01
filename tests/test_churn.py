@@ -7056,12 +7056,12 @@ def test_owner_holds_are_left_out_but_fix_loop_holds_count(churn):
     assert [o["pr"] for o in owed] == [101]
 
 
-def queue_batch(churn, st, snap, opened=None, owed=None, read=None):
+def queue_batch(churn, st, snap, opened=None, owed=None, read=None, foreign=None):
     def open_issue(prs):
         if opened is not None:
             opened.append(prs)
         return 700
-    return churn.queue_rebless_batch(st, snap, owed=owed, open_issue=open_issue, read=read)
+    return churn.queue_rebless_batch(st, snap, owed=owed, open_issue=open_issue, read=read, foreign=lambda: foreign)
 
 
 def owed_n(churn, n, batchable=True):
@@ -7077,6 +7077,32 @@ def test_three_batchable_prs_queue_one_batch_item_in_the_ci_lane(churn):
     assert "rebless_batch.py --prs 100,101,102 --push" in q["task"] and "Do NOT merge" in q["task"]
     assert opened == [[100, 101, 102]] and st["rebless"]["batch"]["issue"] == 700 and "queued" in notes[0]
     assert churn.in_focus(st, q)  # a ci-lane blocker-remover is not held back by the focus lock
+
+
+def test_a_batch_another_host_holds_is_not_opened_a_second_time(churn):
+    st, opened = {"prs": [], "queue": [], "running": []}, []
+    assert queue_batch(churn, st, rb_snap(3), opened, owed=owed_n(churn, 3), foreign="#9 is claimed by nyx") == []
+    assert opened == [] and st["queue"] == [] and "batch" not in st["rebless"]
+
+
+def test_only_another_hosts_open_batch_issue_is_foreign(churn):
+    def issue(title, *labels):
+        return {"number": 9, "title": title, "assignees": [], "labels": [{"name": x} for x in labels]}
+    batch = f"{churn.REBLESS_TITLE}: 3 PRs (#1, #2, #3)"
+    assert churn.foreign_batch([issue(batch, "claim:elsewhere")]) == "#9 is claimed by elsewhere"
+    assert churn.foreign_batch([issue(batch, churn.claim_label())]) is None  # this host's own
+    assert churn.foreign_batch([issue(batch)]) is None  # nobody works on it
+    assert churn.foreign_batch([issue("Rebless batches are slow", "claim:elsewhere")]) is None
+
+
+def test_an_unreadable_issue_list_opens_no_batch(churn, monkeypatch):
+    monkeypatch.setattr(churn, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "no network"))
+    assert churn.foreign_batch()
+
+
+def test_a_golden_groups_own_pr_is_never_batched(churn):
+    snap = {"100": pr(ms="dirty", head="h100", branch="golden-group/1-2-abc")}
+    assert churn.rebless_owed({"prs": [], "queue": []}, snap, files=lambda n, h: {SNAPF}, conflicts=lambda n: [SNAPF]) == []
 
 
 def test_below_the_threshold_or_unbatchable_queues_nothing(churn):
