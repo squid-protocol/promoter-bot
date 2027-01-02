@@ -1183,11 +1183,23 @@ def engine_check_problem(meta: dict) -> str:
         return ""
     r = run([SELFSCAN_PY, ENGINE_CHECK, "--status"], cwd=str(wt), timeout=120)
     why = next((x for x in r.stdout.splitlines() if x.startswith("this branch changes the engine")), "")
-    if why and not any(SNAPSHOT_RE.match(f) for f in
-                       run(["git", "-C", str(wt), "diff", "--name-only", "origin/main...HEAD"], timeout=60).stdout.split()):
+    changed = run(["git", "-C", str(wt), "diff", "--name-only", "origin/main...HEAD"], timeout=60).stdout.split()
+    snapshots = [f for f in changed if SNAPSHOT_RE.match(f)]
+    if (snapshots and any(f.startswith("gitgalaxy/") for f in changed)
+            and not any(f.startswith(".github/workflows/") for f in changed)
+            and not str(meta.get("task") or "").startswith(REBLESS_TITLE)):  # a batch blesses several PRs at once: its job
+        # 2027-01-02: #12818 blessed itself, merged during golden group #12897's CI and voided it (five approved PRs, 65 min);
+        # #12898 and #12900 were next. Only a PR that edits a workflow cannot join a group.
+        return (f"commits {len(snapshots)} golden snapshot file(s): take main's (`git checkout origin/main -- "
+                "tests/golden_master_audit tests/golden_master_zero_dep_audit tests/golden_doom_rosetta`), commit, run "
+                "`engine_ship_check.py --owed` and label the PR `golden:owed`; the golden group blesses it")
+    if why and not snapshots:
         # gitgalaxy #9119: a PR that commits no snapshots leaves them to its golden group and needs every other pass.
         # Without the `golden:owed` label CI's golden check still turns it red. An older tool has no --owed: refused as before
         if run([SELFSCAN_PY, ENGINE_CHECK, "--status", "--owed"], cwd=str(wt), timeout=120).returncode == 0:
+            if meta.get("pr"):  # 2027-01-02: #12895 said "owed" in its body only, and its red golden check read as a real failure
+                with contextlib.suppress(SystemExit):
+                    gh_label(int(meta["pr"]), add="golden:owed")
             return ""
     if r.returncode and not why:  # the tool broke: say so in the log, never blame the PR for it
         log(f"engine check status could not be read in {wt}: {(r.stderr or r.stdout).strip()[-200:]}")
@@ -2300,7 +2312,8 @@ def cmd_worker(a) -> int:
         elif not getattr(a, "check_of", None) and not filler_branch(getattr(a, "branch", None)) \
                 and not main_red_branch(getattr(a, "branch", None) or (getattr(a, "worktree", None) and run(
                     ["git", "-C", str(a.worktree), "branch", "--show-current"]).stdout.strip())) and not in_focus(
-                cur := load_state(), {"issue": issue, "task": task, "lane": getattr(a, "lane", None)}):
+                cur := load_state(), {"issue": issue, "task": task, "lane": getattr(a, "lane", None)}) \
+                and not launches_pr_fix(cur, task):
             f = focus_cfg(cur)
             if not filler_open(cur):
                 raise SystemExit(f"#{issue} is off the focus ({f.get('name')}: "
@@ -6556,6 +6569,7 @@ def tend_bot_prs(gh=None, sh=None, open_issue=None, gate_probe=None) -> list[str
     return lines
 
 
+APPROVED_ORPHAN_H = float(_CFG.get("approved_orphan_h", 3))  # an approved, broken PR left this long is taken over
 ORPHAN_PR_MIN_AGE_MIN = 15  # skip a push mid-flight: give a live run time to claim its own PR before we do
 
 
@@ -6568,7 +6582,9 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
     Adopt any such PR with the same bare shape reap() itself writes for a self-opened one, so it joins the normal
     review queue next tick. Skip one whose issue a live run here already has (it may be about to open/claim this PR
     itself) and one younger than ORPHAN_PR_MIN_AGE_MIN (still mid-push). A golden group's own PR is adopted too once it
-    carries `golden:needs-fix`: a workflow opened it, so nobody else would send it a worker. Returns log lines."""
+    carries `golden:needs-fix`: a workflow opened it, so nobody else would send it a worker. So is any PR of this repo with
+    `shepherd:merge` and `shepherd:needs-fix` and no change for APPROVED_ORPHAN_H: a maintainer approved it and the session
+    that opened it has gone (gitgalaxy #12811 sat conflicting for 16 h, 2027-01-02). Returns log lines."""
     gh = gh or gh_json
     live_issues = {r.get("issue") for r in state.get("running", [])}
     lines = []
@@ -6576,7 +6592,12 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
         ref, n = str((pr.get("head") or {}).get("ref") or ""), pr.get("number")
         m = re.match(r"churn/(\d+)-", ref)
         stuck = ref.startswith("golden-group/") and GROUP_FIX in {x.get("name") for x in pr.get("labels") or []}
-        if not (m or stuck):
+        labels = {x.get("name") for x in pr.get("labels") or []}
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+        left = (not (m or stuck) and head_repo == REPO and {"shepherd:merge", "shepherd:needs-fix"} <= labels
+                and "shepherd:hold" not in labels and not pr.get("draft") and host_role("bot_prs")
+                and bool((t := parse_iso(pr.get("updated_at"))) and now() - t >= dt.timedelta(hours=APPROVED_ORPHAN_H)))
+        if not (m or stuck or left):
             continue
         issue = int(m[1]) if m else n
         if issue in live_issues:
@@ -6588,9 +6609,12 @@ def adopt_orphan_prs(state: dict, gh=None) -> list[str]:
             if any(pr_num(p) == n for p in st.get("prs", [])):
                 continue
             st.setdefault("prs", []).append({"number": n, "issue": issue,
+                                             **({"approved_orphan": True} if left else {}),
                                              "note": "adopted: a golden group that needs a fix" if stuck else
+                                             "adopted: approved, needs a fix, and nobody is on it" if left else
                                              "adopted: open churn/ branch PR this host never launched"})
         lines.append(f"PR #{n}: adopted -- a golden group that needs a fix" if stuck else
+                     f"PR #{n}: adopted -- approved, needs a fix, no change for {APPROVED_ORPHAN_H:g} h" if left else
                      f"PR #{n} (#{issue}): adopted for review -- a churn/ branch PR none of this host's runs opened")
     return lines
 
@@ -8097,9 +8121,31 @@ def in_focus(state: dict, x: dict) -> bool:
         return True  # fixing a filler PR finishes work in hand; a PR left to rot is the stale-PR problem again
     if x.get("main_red_pr"):
         return True  # 2026-10-27: #6785's fix item sat "off focus" while main stayed red
+    if finishes_pr(x):
+        return True
     if x.get("issue") is None:
         return False
     return int(x["issue"]) in set(focus_issues(state)) | {int(p["issue"]) for p in focus_prereqs(state)}
+
+
+STRANDED_FIX_H = float(_CFG.get("stranded_fix_h", 3))
+
+
+def finishes_pr(x: dict) -> bool:
+    """A PR fix that runs whatever the focus. 2027-01-02: PR fixes of another host's issue were queued here at the front and
+    never launched (gitgalaxy #12871, #12895), and a stuck golden group's fix is filed under the PR's own number, which no
+    focus holds (#12899), so the one fix every golden PR waited for could not start on any host.
+    `finish`: a golden group or an approved PR nobody is on. Any other PR fix counts once it waited STRANDED_FIX_H at the same
+    head (a new head drops the item): the host whose work it is has had its turn."""
+    if x.get("auto") != "pr-fix" or not x.get("pr"):
+        return False
+    t = parse_iso(x.get("queued"))
+    return bool(x.get("finish") or (t and now() - t >= dt.timedelta(hours=STRANDED_FIX_H)))
+
+
+def launches_pr_fix(state: dict, task: str | None) -> bool:
+    """The launch is of a queued fix that finishes_pr lets past the focus: the task names its PR."""
+    return any(finishes_pr(q) and re.search(rf"PR #{q['pr']}\b", task or "") for q in state.get("queue", []))
 
 
 def filler_branch(branch: str | None) -> bool:
@@ -8830,10 +8876,20 @@ def gate(state: dict, b: dict, force: list[str], needs: dict[str, str] | None = 
 
 
 def pr_in_hand(n: str, v: dict, live: list[dict]) -> bool:
-    """A live worker is already on PR n: its task names it (#n), or the PR's churn/<issue>- branch is its issue."""
-    tasks = " ".join(r.get("task") or "" for r in live)
-    m = re.match(r"churn/(\d+)-", v.get("branch", ""))
-    return bool(re.search(rf"#{n}\b", tasks) or (m and m.group(1) in {str(r.get("issue")) for r in live}))
+    """A live worker is already on PR n: its task names it (#n), or it works on the PR's branch. A run whose branch is not
+    recorded counts for every churn/<issue>- PR of its issue.
+    2027-01-02: this used to go by the issue alone. nyx always had a #11127 worker running, so all of that epic's PRs read as
+    in hand and their conflicts got no fix item (gitgalaxy #12871, 2.5 h)."""
+    branch = v.get("branch") or ""
+    m = re.match(r"churn/(\d+)-", branch)
+    for r in live:
+        if re.search(rf"#{n}\b", r.get("task") or ""):
+            return True
+        if m and str(r.get("issue")) == m.group(1):
+            on = _run_meta(str(r["run_id"])).get("branch") if r.get("run_id") else None
+            if not on or on == branch:
+                return True
+    return False
 
 
 FLAKE_HOURS = 2
@@ -10274,7 +10330,7 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
         if recently_settling(state, n, v, issue):
             continue
         entry = next((p for p in state.get("prs", []) if isinstance(p, dict) and pr_num(p) == int(n)), None)
-        if v.get("draft") and m and not any(r.get("issue") == issue for r in live):
+        if v.get("draft") and m:  # no live worker is on it: pr_in_hand, above
             # 2026-11-23: a draft skips CI, so its red is the red of an OLDER head and no fix worker can clear it: #9064/#9076
             # sat "red" as drafts until someone marked them ready. A worker's PR left a draft with nobody working on it is marked
             # ready once per head (CI then runs on it); until then it gets no fix item.
@@ -10386,6 +10442,7 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
             state.setdefault("queue", []).insert(0, {
                 "issue": issue, "pr": int(n), "model": "opus" if hand else "sonnet", "needs_owner": False,
                 "task": regraft_task(group, issue, behind, files, why), "auto": "pr-fix", "regraft": True,
+                "queued": iso(now()),
                 **({"also_prs": group[1:]} if group[1:] else {}), **({"head": v["head"]} if v.get("head") else {})})
             queued.update(group)
             added.append(f"#{n} (regraft{', with ' + ', '.join(f'#{g}' for g in group[1:]) if group[1:] else ''})")
@@ -10407,6 +10464,9 @@ def queue_pr_fixes(state: dict, snap: dict, triage=None, update=None, compare=No
                 f"what is real, gates, push; report the PR's CI." + review)
         state.setdefault("queue", []).insert(0, {"issue": issue, "pr": int(n), "model": "opus" if rescue else "sonnet",
                                                  "task": task, "needs_owner": False, "auto": "pr-fix",
+                                                 "queued": iso(now()),
+                                                 **({"finish": True} if GROUP_FIX in why and str(v.get("branch", "")).startswith("golden-group/")
+                                                    or (entry or {}).get("approved_orphan") else {}),
                                                  **({"filler_pr": True} if filler_branch(v.get("branch")) else {}),
                                                  **({"main_red_pr": True} if main_red_branch(v.get("branch")) else {}),
                                                  **({"rescue": True} if rescue else {}),
